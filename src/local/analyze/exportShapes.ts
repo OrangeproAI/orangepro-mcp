@@ -17,6 +17,8 @@ export type SeenBy =
   | "exported_object_method"
   | "object_literal_export"
   | "unnamed_default_export"
+  /** A getter on the exported object, from `defineProperty(X, "name", { get })`, directly or through a helper whose body is just that. */
+  | "exported_object_getter"
   /** A module-level function no export reaches: in the graph to follow a change, never counted. */
   | "local_helper";
 
@@ -155,6 +157,57 @@ function isExportsIdentifier(n: ts.Node): boolean {
 
 function isFunctionValue(n: ts.Node): n is ts.FunctionExpression | ts.ArrowFunction {
   return ts.isFunctionExpression(n) || ts.isArrowFunction(n);
+}
+
+/** `Object.defineProperty(…)` or `Reflect.defineProperty(…)`. */
+function isDefinePropertyCall(n: ts.Node): n is ts.CallExpression {
+  return (
+    ts.isCallExpression(n) &&
+    ts.isPropertyAccessExpression(n.expression) &&
+    ts.isIdentifier(n.expression.expression) &&
+    (n.expression.expression.text === "Object" || n.expression.expression.text === "Reflect") &&
+    n.expression.name.text === "defineProperty"
+  );
+}
+
+/** The `get` member of a property descriptor literal: its value expression, or the `get() {}` method itself. */
+function descriptorGetter(d: ts.Expression | undefined): ts.Expression | ts.MethodDeclaration | null {
+  if (!d) return null;
+  const lit = stripWrappers(d);
+  if (!ts.isObjectLiteralExpression(lit)) return null;
+  let found: ts.Expression | ts.MethodDeclaration | null = null;
+  for (const p of lit.properties) {
+    const name = !ts.isSpreadAssignment(p) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : null;
+    if (name !== "get") continue;
+    if (found) return null;
+    if (ts.isMethodDeclaration(p)) found = p;
+    else if (ts.isPropertyAssignment(p)) found = stripWrappers(p.initializer);
+    else if (ts.isShorthandPropertyAssignment(p)) found = p.name;
+    else return null;
+  }
+  return found;
+}
+
+/**
+ * A getter helper is judged by its body, never its name: a function whose only statement is
+ * `Object.defineProperty(a, b, { get: c, … })` (or `Reflect.…`, or `return` of it) with `a`, `b`
+ * and `c` its own plain parameters. Returns which argument positions carry the owner, the key
+ * and the getter, or null.
+ */
+export function getterHelperPositions(fn: ts.FunctionDeclaration): { owner: number; key: number; getter: number } | null {
+  if (!fn.body || fn.body.statements.length !== 1) return null;
+  const only = fn.body.statements[0];
+  const call = ts.isExpressionStatement(only) ? only.expression : ts.isReturnStatement(only) ? only.expression : undefined;
+  if (!call || !isDefinePropertyCall(call)) return null;
+  const params = fn.parameters.map((p) => (ts.isIdentifier(p.name) && !p.dotDotDotToken && !p.initializer ? p.name.text : null));
+  const at = (e: ts.Node | null | undefined): number => (e && ts.isIdentifier(e) ? params.indexOf(e.text) : -1);
+  const [o, k, d] = call.arguments;
+  const g = descriptorGetter(d);
+  const owner = at(o);
+  const key = at(k);
+  const getter = g && !ts.isMethodDeclaration(g) ? at(g) : -1;
+  if (owner < 0 || key < 0 || getter < 0 || new Set([owner, key, getter]).size !== 3) return null;
+  return { owner, key, getter };
 }
 
 function isPlainAssignment(n: ts.Node): n is ts.BinaryExpression {
@@ -817,6 +870,54 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
       continue;
     }
     const expr = stripParens(stmt.expression);
+
+    // A getter on the exported object: `defineProperty(X, "name", { get: fn })`, directly or through
+    // a module-level helper whose whole body is that call (judged by the body, not the name).
+    if (exported && ts.isCallExpression(expr)) {
+      const exportedName = exported.name;
+      let key: ts.Expression | undefined;
+      let getter: ts.Node | null | undefined;
+      let ownerArg: ts.Expression | undefined;
+      const helper = ts.isIdentifier(expr.expression) ? facts.topFunctions.get(expr.expression.text) : undefined;
+      const positions = helper ? getterHelperPositions(helper) : null;
+      if (positions) {
+        ownerArg = expr.arguments[positions.owner];
+        key = expr.arguments[positions.key];
+        getter = expr.arguments[positions.getter] ? stripWrappers(expr.arguments[positions.getter]) : undefined;
+      } else if (isDefinePropertyCall(expr)) {
+        ownerArg = expr.arguments[0];
+        key = expr.arguments[1];
+        getter = descriptorGetter(expr.arguments[2]);
+      }
+      if (ownerArg && ts.isIdentifier(stripWrappers(ownerArg)) && (stripWrappers(ownerArg) as ts.Identifier).text === exportedName) {
+        const keyText = key && (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) ? key.text : null;
+        const fn: FunctionLikeNode | null = getter && (isFunctionValue(getter) || ts.isMethodDeclaration(getter)) ? getter : null;
+        if (keyText !== null && fn && IDENTIFIER_RE.test(keyText)) {
+          const name = `${exportedName}.${keyText}`;
+          // The direct form already counts as one write of the key; a helper call adds none.
+          const priorWrites = exportWrites(keyText) - (positions ? 0 : 1);
+          if (priorWrites > 0 || byName.has(name) || literalKeysOfExported.has(keyText) || exportOpen()) {
+            report("duplicate_member", stmt, exportedName, keyText);
+            continue;
+          }
+          const shape: ExportShape = {
+            seenBy: "exported_object_getter",
+            form: "member",
+            name,
+            kind: "method",
+            memberOf: exportedName,
+            aliases: [],
+            node: fn,
+            anchor: stmt,
+            ownerBinding: exported.binding,
+            targets: [name]
+          };
+          byName.set(name, shape);
+          shapes.push(shape);
+          continue;
+        }
+      }
+    }
 
     // helper_defined: a top-level call passing the exported object and a function to a local helper.
     if (exported && ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && (facts.topFunctions.has(expr.expression.text) || facts.topConstFns.has(expr.expression.text))) {

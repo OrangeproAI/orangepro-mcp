@@ -145,7 +145,8 @@ describe("counting: a library's methods handed out by its entry file", () => {
 describe("the entry-file rule is followed only when it can be read without guessing", () => {
   // `twice` matches no behavior-like name rule, so it counts only when its file is public.
   const part = "var part = module.exports = {};\npart.twice = function (a) { return a * 2; };\n";
-  const countedPart = (entry: string): string[] => counted(analyzeRepo(repo({ "index.js": entry, "lib/part.js": part }, { name: "x", main: "index.js" })), "lib/part.js");
+  // An app package (`private: true`): the entry-file rule alone decides, without the library reach rule.
+  const countedPart = (entry: string): string[] => counted(analyzeRepo(repo({ "index.js": entry, "lib/part.js": part }, { name: "x", main: "index.js", private: true })), "lib/part.js");
 
   it("follows `exports.name = require()` directly, through a variable bound once, and again in the file it reaches", () => {
     expect(countedPart("exports.part = require('./lib/part');\n")).toEqual(["part.twice"]);
@@ -162,19 +163,19 @@ describe("the entry-file rule is followed only when it can be read without guess
   });
 
   it("reports the re-export spellings it does not follow", () => {
-    const g = analyzeRepo(repo({ "index.js": "module.exports = { part: require('./lib/part') };\n", "lib/part.js": part }, { name: "x", main: "index.js" }));
+    const g = analyzeRepo(repo({ "index.js": "module.exports = { part: require('./lib/part') };\n", "lib/part.js": part }, { name: "x", main: "index.js", private: true }));
     expect(counted(g, "lib/part.js")).toEqual([]);
     expect(g.analysis?.not_supported?.files["index.js"]).toEqual([{ code: "public_reexport_not_followed", name: "./lib/part", start_line: 1, end_line: 1 }]);
-    const property = analyzeRepo(repo({ "index.js": "module.exports = require('./lib/part').default;\n", "lib/part.js": part }, { name: "x", main: "index.js" }));
+    const property = analyzeRepo(repo({ "index.js": "module.exports = require('./lib/part').default;\n", "lib/part.js": part }, { name: "x", main: "index.js", private: true }));
     expect(property.analysis?.not_supported?.files["index.js"]).toEqual([{ code: "public_reexport_not_followed", name: "./lib/part", start_line: 1, end_line: 1 }]);
     // `var exports = module.exports = {}` keeps `exports` attached; a write on an unrelated local object hands nothing out.
-    const rebound = analyzeRepo(repo({ "index.js": "var exports = module.exports = {};\nexports.part = require('./lib/part');\n", "lib/part.js": part }, { name: "x", main: "index.js" }));
+    const rebound = analyzeRepo(repo({ "index.js": "var exports = module.exports = {};\nexports.part = require('./lib/part');\n", "lib/part.js": part }, { name: "x", main: "index.js", private: true }));
     expect(counted(rebound, "lib/part.js")).toEqual(["part.twice"]);
-    const unrelated = analyzeRepo(repo({ "index.js": "var cache = {};\ncache.part = require('./lib/part');\nexports.size = function () { return Object.keys(cache).length; };\n", "lib/part.js": part }, { name: "x", main: "index.js" }));
+    const unrelated = analyzeRepo(repo({ "index.js": "var cache = {};\ncache.part = require('./lib/part');\nexports.size = function () { return Object.keys(cache).length; };\n", "lib/part.js": part }, { name: "x", main: "index.js", private: true }));
     expect(unrelated.analysis?.not_supported).toBeUndefined();
-    const typeOnly = analyzeRepo(repo({ "index.ts": "import type { Part } from './lib/kinds';\nexport { Part };\nexport function size(p: Part) { return p.items.length; }\n", "lib/kinds.ts": "export interface Part { items: string[] }\n" }, { name: "x", main: "index.ts" }));
+    const typeOnly = analyzeRepo(repo({ "index.ts": "import type { Part } from './lib/kinds';\nexport { Part };\nexport function size(p: Part) { return p.items.length; }\n", "lib/kinds.ts": "export interface Part { items: string[] }\n" }, { name: "x", main: "index.ts", private: true }));
     expect(typeOnly.analysis?.not_supported).toBeUndefined();
-    const esm = analyzeRepo(repo({ "index.js": "import part from './lib/part.js';\nimport * as more from './lib/more.js';\nexport { more };\nexport default part;\n", "lib/part.js": part, "lib/more.js": part }, { name: "x", main: "index.js" }));
+    const esm = analyzeRepo(repo({ "index.js": "import part from './lib/part.js';\nimport * as more from './lib/more.js';\nexport { more };\nexport default part;\n", "lib/part.js": part, "lib/more.js": part }, { name: "x", main: "index.js", private: true }));
     expect(esm.analysis?.not_supported?.files["index.js"]).toEqual([{ code: "public_reexport_not_followed", name: "./lib/more.js, ./lib/part.js", start_line: 3, end_line: 4 }]);
   });
 });
@@ -318,7 +319,7 @@ describe("not-supported shapes are disclosed in the analysis", () => {
   it("lists them per file with a total and a count per code, and omits the block when there are none", () => {
     const g = analyzeRepo(
       repo({
-        "lib/a.js": "var a = module.exports = {};\nfunction define(o, n, f) { Object.defineProperty(o, n, { get: f }); }\ndefine(a, 'size', function () { return 1; });\n",
+        "lib/a.js": "var a = module.exports = {};\nfunction define(o, n, f) { log(n); Object.defineProperty(o, n, { get: f }); }\ndefine(a, 'size', function () { return 1; });\n",
         "lib/b.js": "module.exports = function () { return 1; };\n"
       })
     );

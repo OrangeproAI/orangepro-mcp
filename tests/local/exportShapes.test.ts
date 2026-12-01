@@ -94,7 +94,8 @@ describe("way 3 — exported-object method", () => {
     expect(codes(src)).toEqual(["computed_or_nested"]);
   });
   it("reports helper-defined members, unjudgeable owners and ambiguous owners", () => {
-    const helper = "var kit = module.exports = {};\nfunction define(obj, name, getter) { Object.defineProperty(obj, name, { get: getter }); }\ndefine(kit, 'size', function size() { return 1; });\n";
+    // A helper that does more than define a getter cannot be read without guessing.
+    const helper = "var kit = module.exports = {};\nfunction define(obj, name, getter) { log(name); Object.defineProperty(obj, name, { get: getter }); }\ndefine(kit, 'size', function size() { return 1; });\n";
     expect(names(helper)).toEqual([]);
     expect(extract(helper).not_supported).toEqual([{ code: "helper_defined", owner: "kit", name: "size", start_line: 3, end_line: 3 }]);
     expect(codes("var kit = makeKit();\nmodule.exports = kit;\nkit.run = function () { return 1; };\n")).toEqual(["owner_kind"]);
