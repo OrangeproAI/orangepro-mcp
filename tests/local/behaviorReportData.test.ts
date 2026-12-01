@@ -795,6 +795,34 @@ describe("both reports read one report model", () => {
   });
 });
 
+describe("detailed report JSON and CSV embeds", () => {
+  it("round-trips marker strings through the detailed report JSON and CSV embeds", async () => {
+    const { renderDetailedReport } = await import("../../src/local/viz/detailedReport.js");
+    const marker = '"</script><img src=x>" ' + String.fromCharCode(0x2028, 0x2029, 0x2713);
+    const model = await reportModelOf(withDelete(graph()));
+    const marked = { ...model, repo: { ...model.repo, name: marker } };
+    const crlf = String.fromCharCode(13, 10);
+    const csv = String.fromCharCode(0xfeff) + "ID,Note" + crlf + '1,"' + marker.replaceAll('"', '""') + '"' + crlf;
+    const html = renderDetailedReport({ model: marked, csv });
+    const scriptText = (id: string): string => {
+      const open = '<script type="application/json" id="' + id + '">';
+      const start = html.indexOf(open);
+      expect(start).toBeGreaterThan(-1);
+      const end = html.indexOf("</script>", start + open.length);
+      return html.slice(start + open.length, end);
+    };
+    // The model field survives the JSON embed byte-for-byte.
+    expect((JSON.parse(scriptText("report-data")) as { repo: { name: string } }).repo.name).toBe(marker);
+    // The CSV survives the JSON embed byte-for-byte, BOM and CRLF included.
+    expect(JSON.parse(scriptText("tests-csv"))).toBe(csv);
+    // No literal closing-script or injected element leaks into the page.
+    expect(html).not.toContain(marker);
+    expect(html).not.toContain("<img src=x>");
+    // Rendering the same input twice gives the same bytes.
+    expect(renderDetailedReport({ model: marked, csv })).toBe(html);
+  });
+});
+
 describe("report feedback links (FB01-FB04)", () => {
   const render = async (feedback?: import("../../src/local/feedback.js").ReportFeedback) => {
     const { renderSummaryReport } = await import("../../src/local/viz/summaryReport.js");
