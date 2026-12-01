@@ -362,12 +362,12 @@ export function failedAtAssertion(detail: Record<string, unknown> | undefined, t
 }
 
 /**
- * The runner stopped the test at its own per-test time limit: Mocha by its error code, Vitest and Jest by the
- * fixed first words of their message. Never the stage's deadline.
+ * The runner stopped the test at its own per-test time limit: Mocha by its error code, node:test by the kind
+ * its event names, Vitest and Jest by the fixed first words of their message. Never the stage's deadline.
  */
 export function runnerTimedOut(detail: Record<string, unknown> | undefined): boolean {
   if (!detail) return false;
-  if (detail.code === "ERR_MOCHA_TIMEOUT") return true;
+  if (detail.code === "ERR_MOCHA_TIMEOUT" || detail.failureType === "testTimeoutFailure") return true;
   const message = String(detail.message ?? "").split("\n")[0] ?? "";
   return /^Test timed out in \d+ ?ms\b/.test(message) || /^(thrown: )?"?Exceeded timeout of \d+ ?ms for a test\b/.test(message);
 }
@@ -995,7 +995,7 @@ export function opProbeFault(root: string, opts: ProbeFaultOptions, deps: ProbeF
   if (!existsSync(nodeModules) || !lstatSync(nodeModules).isDirectory() || !realInside(sourceRoot, nodeModules)) {
     throw new ProbeFaultRefusal("not_installed", `${sourceRoot} has no node_modules folder of its own: install the fixture first (inside the boundary).`);
   }
-  const installed = installedRunner(sourceRoot, fixture.runner);
+  const installed = installedRunner(sourceRoot, fixture.runner, fixture.node);
   if ("problem" in installed) throw new ProbeFaultRefusal("not_installed", installed.problem);
   const runnerVersion = installed.version;
   const statusBefore = trackedStatus(sourceRoot);

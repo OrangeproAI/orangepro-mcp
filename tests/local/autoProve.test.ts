@@ -278,6 +278,20 @@ describe("autoProve — proof outcomes", () => {
     expect(opRtm(W, { format: "json" }).summary.proven).toBe(0);
   });
 
+  it("no supported runner found for the test → needs_setup (runner_missing) with the cause named, never 'does not protect'", async () => {
+    const W = makeWorkspace();
+    const noRunner = JSON.stringify({
+      runner: "unknown", replacementMode: "return-json", test: "t", target: "service.ts", method: "createOrder", medianProofMs: 0,
+      status: "unrunnable", proven: false, reason: "no supported test runner found for t (this proof runs Jest, Vitest, Mocha and node:test)",
+      baseline: { exitCode: 1, timedOut: false, failureSummary: "no supported test runner found" }, mutant: { exitCode: 1, timedOut: false, assertionFailure: false }
+    });
+    const res = await autoProve(W, { autoLimit: 1 }, baseDeps(KEY_ENV, { generate: fakeGenerate([fakeTest()]), dynamicProofRunner: (args: string[] = []) => ({ exitCode: 0, stderr: "", stdout: withBoundEcho(noRunner, args) }) }));
+    expect(res.proven).toBe(0);
+    expect(res.attempts[0]).toMatchObject({ classification: "needs_setup", category: "runner_missing" });
+    expect(res.attempts[0].reason).toContain("no supported test runner found for t");
+    expect(res.needs_setup.length).toBe(1);
+  });
+
   it("8. ambiguous baseline failure (no captured detail) → non_killing honest unproven, NOT needs_setup", async () => {
     const W = makeWorkspace();
     const res = await autoProve(

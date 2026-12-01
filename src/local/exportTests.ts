@@ -352,7 +352,7 @@ function exportTests(root: string, opts: ExportTestsOptions, deps: ProbeFaultDep
   const controls = textControls(run.record.identity.file, fileBytes, plan.mutated, plan);
   if (!controls) return refuse("run_invalid", `the fault ${run.faultRecord.operator.id} has no text controls, so its verify run cannot have been verified.`);
   const fixture = asExport(() => readFixture(run.fixtureBytes));
-  const installed = existsSync(nodeModules) && lstatSync(nodeModules).isDirectory() && realInside(sourceRoot, nodeModules) ? installedRunner(sourceRoot, fixture.runner) : { problem: `${sourceRoot} has no node_modules folder of its own: install the fixture first (inside the boundary).` };
+  const installed = existsSync(nodeModules) && lstatSync(nodeModules).isDirectory() && realInside(sourceRoot, nodeModules) ? installedRunner(sourceRoot, fixture.runner, fixture.node) : { problem: `${sourceRoot} has no node_modules folder of its own: install the fixture first (inside the boundary).` };
   if ("problem" in installed) refuse("not_installed", installed.problem);
   const runnerVersion = "version" in installed ? installed.version : "unknown";
   if (fixture.baselinePassing === null) refuse("run_invalid", "the fixture records no baseline count.");

@@ -711,7 +711,7 @@ function classifyProof(result: ProveLoopResult, ctx: ClassifyContext): ProofClas
   if ("status" in result && result.status === "unrunnable") {
     // Setup did not run (env non-event) — nothing was minted, target needs setup.
     const reason = result.reason;
-    const category: AutoProveSetupCategory | undefined = /runner binary not found|unsupported or unknown test runner/i.test(reason)
+    const category: AutoProveSetupCategory | undefined = /runner binary not found|unsupported or unknown test runner|no supported test runner found/i.test(reason)
       ? "runner_missing"
       : /no go\.mod found|no pom\.xml|no maven or gradle|build\.gradle|no python project root/i.test(reason)
         ? "module_root_missing"
@@ -743,6 +743,10 @@ function classifyProof(result: ProveLoopResult, ctx: ClassifyContext): ProofClas
         reason: GO_COMPILE_REASON,
         category: "go_package_build_failure"
       };
+    }
+    // No runner could be told for the test: nothing ran, so this is a missing runner, never a test that does not protect.
+    if (/no supported test runner found/i.test(failureSummary ?? "")) {
+      return { classification: "needs_setup", reason: dyn.oracle.reason ?? "No supported test runner found for the test.", category: "runner_missing" };
     }
     const { category, reason } = classifyBaselineFailure({
       failureSummary,
