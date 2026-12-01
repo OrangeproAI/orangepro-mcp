@@ -356,8 +356,9 @@ that describes how the repository runs its tests and in which container, and the
   checkout is not changed. It needs Docker and an installed checkout (the fixture's test runner in `node_modules`).
 
   **Which test runner.** The first word of the fixture's `commands.full_suite_expanded` names it:
-  `mocha`, `vitest` (versions 4 and 5) or `jest` (version 30). Anything else is refused by name, and
-  so is a runner that is named but not installed.
+  `mocha`, `vitest` (versions 4 and 5), `jest` (version 30), or `node` / `tsx` with `--test` for
+  Node's own runner, `node:test` (on Node 22). Anything else is refused by name, and so is a runner
+  that is named but not installed.
   - Mocha runs with the fixture's options only, never the repository's own `.mocharc`.
   - Vitest and Jest load the repository's own config, since their projects do not run without it. Over
     it the stage forces: one try per test, no stop at the first failure, no coverage, an empty run
@@ -375,6 +376,30 @@ that describes how the repository runs its tests and in which container, and the
   - A new test is one added `it(…)` call (on Vitest and Jest, `it(…)` or `test(…)`), a statement of
     its own. A new row in a table of cases is refused, and so are `.each`, `.todo`, `.fails`,
     `.skipIf`, `.retry` and the runner's helper object (`vi`, `jest`) on the added lines.
+  - `node:test`: the fixture's command is `node --test …`, `node --import tsx --test …` or
+    `tsx --test …` (the same thing). `--test` must be there: a test file run by itself
+    (`node test/file.js`) is refused, because then nothing separates a test from the report about
+    it. The only loader is the project's own tsx, and the only other option taken is
+    `--test-concurrency`; the option that runs test files inside the runner's own process is
+    refused by name. Each test file runs in a process of its own and OrangePro's reporter in the
+    runner's, where it signs the one report. The runner's version is the Node version of the
+    fixture's image, so a `node:test` fixture must give `environment.node`; a major other than 22
+    is refused until it is measured. The checkout still needs its `node_modules` folder.
+    - A test left unfinished when its file ends ("cancelled") is a failure that is not at an
+      assertion: never a pass, and never a catch by itself. Node's own per-test time limit is read
+      as the runner's time-out, so the repeat rule above applies to it.
+    - A test file whose process ends before it reports any test is a failure of the file, and the
+      runner's totals then disagree with the report, which is no claim.
+    - A new test is one added `it(…)` or `test(…)` call with a title and a function that takes no
+      parameter. Options (`{ skip }`, `{ todo }`, `{ timeout }`), the test context (`t.test(…)`,
+      `t.mock`), `mock`, `.only`, `.skip` and `.todo` are refused.
+    - With tsx, the faulty file's syntax check uses the esbuild beside the project's tsx, and the
+      witness runs under `node --import tsx`.
+    - Known limits: a test file's process tells the runner its own results over a channel that is
+      not signed, and it runs as the same user as the reporter, so code written for the purpose can
+      read the reporter's memory through `/proc`. What a test prints never reaches the report, and
+      the key is not in a test's input, environment or arguments. `verify-test` says so in the
+      verdict's `limits`.
   - Known limits: Jest reports a failing `beforeAll` as a failure of each test under it, not as a
     hook failure, and does not report an error thrown after a test has finished.
   - A run with no `--tests` and `--full-suite` names its two test stages `original_suite` and

@@ -206,11 +206,11 @@ Usage:
     # also returns top_risk_gaps: unproven code symbols ranked by OrangePro Risk Score (P × I × D)
   opro record --target-symbol sym:file#Symbol [--test path] [--agent-pass true|false] [--evidence-ids id1,id2] [--provider openai] [--model gpt-5.3-codex] [--prompt-version v1] [--json]
     # record writes static reprove diagnostics only; public Proven requires \`opro prove\`
-  opro prove --target-symbol sym:file#Symbol --test path --replacement 'return ...;' [--target-file path] [--method name] [--replacement-mode return-json|promise-json] [--runner auto|vitest|jest|mocha|pytest] [--link-node-modules] [--target-record file.json] [--preview] [--json]
+  opro prove --target-symbol sym:file#Symbol --test path --replacement 'return ...;' [--target-file path] [--method name] [--replacement-mode return-json|promise-json] [--runner auto|vitest|jest|mocha|node:test|pytest] [--link-node-modules] [--target-record file.json] [--preview] [--json]
     # runs the dynamic targeted-proof oracle and writes a metadata-only ledger certificate only when baseline-green → mutant assertion-fail closes
     # --target-record: a changed-target record, rebuilt from the file, git and the graph and refused on any difference
     # --preview: for a JS/TS function (always changed by its exact position), print the diff only (no test run, no ledger record; --test not needed)
-  opro prove-loop --target-symbol sym:file#Symbol --test path --replacement 'return ...;' [--setup 'npm run build'] [--setup 'npm ci'] [--setup-timeout-ms 120000] [--build 'npm run build'] [--build-timeout-ms 300000] [--source path] [--runner auto|vitest|jest|mocha|pytest] [--link-node-modules] [--target-record file.json] [--json]
+  opro prove-loop --target-symbol sym:file#Symbol --test path --replacement 'return ...;' [--setup 'npm run build'] [--setup 'npm ci'] [--setup-timeout-ms 120000] [--build 'npm run build'] [--build-timeout-ms 300000] [--source path] [--runner auto|vitest|jest|mocha|node:test|pytest] [--link-node-modules] [--target-record file.json] [--json]
     # trusted-local wrapper: runs each --setup command in the source checkout, then \`opro prove\` (unchanged oracle + cert), then refreshes the behavior report; setup failure returns unrunnable (never Proven)
     # --build (also on \`opro prove\`; or proof.build in .orangepro/config.json): plain words, run in each isolated copy after the fault and before the test,
     # for tests that import built files (TS/JS); a build that fails or runs past its limit is unrunnable, with the reason
@@ -1215,9 +1215,9 @@ async function main(): Promise<number> {
         throw new Error("--replacement-mode must be one of: return-json, promise-json");
       }
       const proofRunner =
-      flags.runner === undefined ? undefined : flags.runner === "auto" || flags.runner === "vitest" || flags.runner === "jest" || flags.runner === "mocha" || flags.runner === "pytest" ? flags.runner : undefined;
+      flags.runner === undefined ? undefined : flags.runner === "auto" || flags.runner === "vitest" || flags.runner === "jest" || flags.runner === "mocha" || flags.runner === "node:test" || flags.runner === "pytest" ? flags.runner : undefined;
     if (flags.runner !== undefined && !proofRunner) {
-      throw new Error("--runner must be one of: auto, vitest, jest, mocha, pytest");
+      throw new Error("--runner must be one of: auto, vitest, jest, mocha, node:test, pytest");
       }
       const targetRecord = readTargetRecordFlag(cwd, flags["target-record"]);
       const recordSymbol: unknown = (targetRecord as { identity?: { symbol_id?: unknown } } | undefined)?.identity?.symbol_id;
@@ -1291,9 +1291,9 @@ async function main(): Promise<number> {
         throw new Error("--replacement-mode must be one of: return-json, promise-json");
       }
       const proofRunner =
-      flags.runner === undefined ? undefined : flags.runner === "auto" || flags.runner === "vitest" || flags.runner === "jest" || flags.runner === "mocha" || flags.runner === "pytest" ? flags.runner : undefined;
+      flags.runner === undefined ? undefined : flags.runner === "auto" || flags.runner === "vitest" || flags.runner === "jest" || flags.runner === "mocha" || flags.runner === "node:test" || flags.runner === "pytest" ? flags.runner : undefined;
     if (flags.runner !== undefined && !proofRunner) {
-      throw new Error("--runner must be one of: auto, vitest, jest, mocha, pytest");
+      throw new Error("--runner must be one of: auto, vitest, jest, mocha, node:test, pytest");
       }
       // The loop always runs the test and writes the ledger: a diff-only run is `opro prove --preview`.
       if (flags.preview !== undefined) {

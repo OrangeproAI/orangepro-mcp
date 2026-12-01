@@ -389,7 +389,7 @@ export function loadProofAttempts(root: string): ProofAttemptsFile | null {
  */
 export function blockerCategoryFor(attempt: { category?: string; reason?: string }): ProofBlockerCategory {
   const reason = attempt.reason ?? "";
-  if (/runner binary not found|unsupported or unknown test runner/i.test(reason)) return "runner_missing";
+  if (/runner binary not found|unsupported or unknown test runner|no supported test runner found/i.test(reason)) return "runner_missing";
   if (/no go\.mod found|no pom\.xml|no maven or gradle|build\.gradle/i.test(reason)) return "module_root_missing";
   if (/ambiguous|appears more than once|uniquely passed|not uniquely/i.test(reason)) return "assertion_binding";
   const cat = attempt.category as ProofBlockerCategory | undefined;
