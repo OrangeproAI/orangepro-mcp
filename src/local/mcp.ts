@@ -68,13 +68,33 @@ const Workspace = {
 
 const DEFAULT_MARKDOWN_RTM_LIMIT = 500;
 
+const MCP_SERVER_DESCRIPTION =
+  "Catches behavior regressions after merge, before release. Maps a local checkout, ranks test gaps, and proves tests with targeted mutation proof. Runs locally; mapping, ranking and proof need no model key.";
+
+const MCP_SERVER_INSTRUCTIONS = `OrangePro is post-merge behavior-based regression detection. Run it on a local checkout of the merged build, after merge and before release. It is not a pull-request gate or a release gate.
+
+Start with orangepro_start. It builds the evidence graph, writes the reports (behavior-coverage.html, short_behavior-coverage.html, tests.csv, rtm.md), and returns next actions. Mapping, gap ranking and proof need no model key. Drafting tests with real assertions needs a model provider; without one, placeholders are returned.
+
+After start, use orangepro_find_test_gaps, pick a high-priority gap, then orangepro_generate_tests for that target when a provider is configured. Use only generated tests that include run_hints. Write each test to its suggested_path, run its run_command, then call the returned prove_run args after a pass to attempt public Proven. Use orangepro_record_run only for static diagnostics.
+
+orangepro_prove and orangepro_prove_loop run targeted mutation proof. A test is Proven only when it passed on the original code and failed at its own assertion after the credited function was broken in an isolated copy.
+
+Optional base_ref arguments summarize or focus on what changed versus that git ref on the current checkout. Do not invent a pull request or a diff if there is none.
+
+AI candidate links and flows are optional and never affect Proven coverage. This server has no upload, commit or push tools. orangepro_install_github_action previews an opt-in post-merge workflow and writes nothing unless confirmed.`;
+
 /**
- * MCP server exposing OrangePro local graph/test tools. Agent-agnostic (Cursor,
- * Codex, Claude, Copilot, …). No upload, commit or push tools; the one tool that
- * writes files into a checkout (the Actions installer) previews unless confirmed.
+ * MCP server exposing OrangePro local graph/test tools. Post-merge
+ * behavior-based regression detection on a merged checkout, before release.
+ * Agent-agnostic (Cursor, Codex, Claude, Copilot, …). No upload, commit or
+ * push tools; the one tool that writes files into a checkout (the Actions
+ * installer) previews unless confirmed.
  */
 export function createLocalServer(): McpServer {
-  const server = new McpServer({ name: "orangepro-local", version: ORANGEPRO_VERSION });
+  const server = new McpServer(
+    { name: "orangepro-local", version: ORANGEPRO_VERSION, description: MCP_SERVER_DESCRIPTION },
+    { instructions: MCP_SERVER_INSTRUCTIONS }
+  );
   const root = (ws?: string): string => ws || process.cwd();
 
   server.registerTool(
@@ -82,11 +102,11 @@ export function createLocalServer(): McpServer {
     {
       title: "Start OrangePro",
       description:
-        "One-command local setup for a repo or PR: analyze sources, auto-apply weak AI candidate links and candidate flows when a real BYOK provider is configured, write behavior-coverage.html (detailed report), short_behavior-coverage.html (summary), tests.csv + rtm.md, summarize changed/gap targets, and return agent next actions. When nothing changed since the last run it returns at once with unchanged_since and reuses the reports (fresh=true forces a full run). AI lanes stay separate and never affect Proven coverage.",
+        "One-command local run on a checkout, after merge and before release: analyze sources, auto-apply weak AI candidate links and candidate flows when a real BYOK provider is configured, write behavior-coverage.html (detailed report), short_behavior-coverage.html (summary), tests.csv + rtm.md, summarize changed/gap targets, and return agent next actions. When nothing changed since the last run it returns at once with unchanged_since and reuses the reports (fresh=true forces a full run). AI lanes stay separate and never affect Proven coverage. Optional base_ref summarizes what changed versus that git ref; it is not a pull-request or release gate.",
       inputSchema: {
         ...Workspace,
         source: z.string().optional().describe("Source path to analyze. Defaults to workspace."),
-        base_ref: z.string().optional().describe("Optional PR/diff base ref. Default auto-detects main/master when possible."),
+        base_ref: z.string().optional().describe("Optional git base ref to summarize what changed versus that ref. Default auto-detects main/master when possible. Not a pull-request gate."),
         include_markdown: z.boolean().optional().describe("Enrich requirements-like Markdown docs. Default true."),
         generate_coverage: z.boolean().optional().describe("Run safe local coverage generation before analyze where supported. Default false."),
         coverage_timeout_ms: z.number().int().min(1000).max(600000).optional().describe("Per-command coverage-generation timeout."),
@@ -296,7 +316,7 @@ export function createLocalServer(): McpServer {
     {
       title: "Run dynamic targeted proof",
       description:
-        "Run the dynamic targeted-proof oracle for a CodeSymbol and append a metadata-only ledger certificate. Public Proven closes only when baseline green plus a valid sentinel mutation of the credited symbol fails the same test at an assertion. Static record_run is diagnostics only.",
+        "Run targeted mutation proof for a CodeSymbol and append a metadata-only ledger certificate. Public Proven closes only when the test was green on the original and a valid sentinel mutation of the credited symbol fails the same test at an assertion. Static record_run is diagnostics only.",
       inputSchema: {
         ...Workspace,
         target_symbol: z.string().optional().describe("Exact CodeSymbol external id, e.g. sym:src/service.ts#OrderService.createOrder. Preferred."),
@@ -352,7 +372,7 @@ export function createLocalServer(): McpServer {
     {
       title: "Setup, run dynamic proof, refresh report",
       description:
-        "Product wrapper around orangepro_prove: run trusted-local setup_commands in the source checkout, then the UNCHANGED dynamic targeted-proof oracle, then refresh the behavior report. Setup is non-secret repo prep only (build/install/shim); a setup failure returns unrunnable, does not run the oracle, and leaves the ledger untouched (never Proven). Public Proven still closes only through the unchanged certificate.",
+        "Product wrapper around orangepro_prove: run trusted-local setup_commands in the source checkout, then the unchanged targeted mutation proof, then refresh the behavior report. Setup is non-secret repo prep only (build/install/shim); a setup failure returns unrunnable, does not run the proof, and leaves the ledger untouched (never Proven). Public Proven still closes only through the unchanged certificate.",
       inputSchema: {
         ...Workspace,
         target_symbol: z.string().optional().describe("Exact CodeSymbol external id, e.g. sym:src/service.ts#OrderService.createOrder. Preferred."),
@@ -443,7 +463,7 @@ export function createLocalServer(): McpServer {
         ...Workspace,
         format: z.enum(["md", "csv", "json"]).optional().describe("Output format. Default md."),
         output_path: z.string().optional().describe("Output path. Default .orangepro/rtm.<format>."),
-        base_ref: z.string().optional().describe("Optional PR/diff scope. Restricts rows to behaviors touched vs this ref."),
+        base_ref: z.string().optional().describe("Optional git base ref. Restricts rows to behaviors touched versus this ref. Not a pull-request gate."),
         status: z.array(z.string()).optional().describe("Optional status filter, e.g. ['no-link','runtime','associated']."),
         limit: z.number().int().min(1).max(50000).optional().describe("Optional max rows to emit. Markdown defaults to 500 rows; JSON/CSV are uncapped unless set.")
       },
@@ -492,7 +512,7 @@ export function createLocalServer(): McpServer {
     {
       title: "Changed-file impact",
       description:
-        "DIFF/PR TOOL — only for real code-review situations. Summarizes what changed vs a base git ref and which local graph behaviors/tests are affected (basic changed-file impact; no deep route/API shape analysis). Requires a git repo and a real diff: returns status 'no_diff' / 'no_code_changes' (diff was docs-only) / 'missing_base_ref' / 'not_a_git_repo' with guidance instead of fabricated impact when there is nothing to analyze. For baseline (no-PR) test opportunities use orangepro_find_test_gaps.",
+        "Summarizes what changed versus a base git ref on the local checkout and which local graph behaviors/tests are affected (basic changed-file impact; no deep route/API shape analysis). For reviewing changes after merge, on the merged build; not a pull-request or release gate. Requires a git repo and a real diff: returns status 'no_diff' / 'no_code_changes' (diff was docs-only) / 'missing_base_ref' / 'not_a_git_repo' with guidance instead of fabricated impact when there is nothing to analyze. For gap ranking without a diff, use orangepro_find_test_gaps.",
       inputSchema: { ...Workspace, base_ref: z.string().optional().describe("Base git ref to diff against. Default 'main'.") },
       annotations: { readOnlyHint: true, destructiveHint: false }
     },
@@ -580,7 +600,7 @@ export function createLocalServer(): McpServer {
       inputSchema: {
         ...Workspace,
         target_ids: z.array(z.string()).optional().describe("Behavior/requirement external ids to target. Default: the top-gap behavior. Pass several to split the budget across them (each gets a test when the budget allows, in priority order)."),
-        base_ref: z.string().optional().describe("PR-scoped generation: restrict to the behaviors the diff vs this ref touches (e.g. 'main') — for branch/PR review, target only the changed code. Requires a git repo + a real diff; returns structured guidance (status + guidance) instead of fabricating when there is none. Overrides target_ids."),
+        base_ref: z.string().optional().describe("Restrict generation to the behaviors the diff versus this ref touches (e.g. 'main') — focus on what changed on this checkout. Requires a git repo and a real diff; returns structured guidance (status + guidance) instead of fabricating when there is none. Overrides target_ids. Not a pull-request gate."),
         framework: z.string().optional().describe("Framework hint, e.g. 'playwright', 'vitest', 'pytest'."),
         limit: z.number().int().min(1).max(5).optional().describe("Total tests to generate (1-5), spread across local scenario buckets. Default 3."),
         provider: z
