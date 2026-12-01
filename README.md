@@ -470,8 +470,8 @@ opro generate --pr 1234       # checks out PR #1234 (asks first; refuses on a di
 
 ## Hosted platform
 This repository is the free local tool. The [OrangePro platform](https://orangepro.ai) adds:
-- a persistent graph across PRs and repositories;
-- CI gates on evidence and risk changes;
+- a persistent graph of merged changes across repositories;
+- post-merge behavior-based regression detection;
 - requirement and incident correlation;
 - team dashboards.
 
