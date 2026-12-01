@@ -274,11 +274,15 @@ Besides `export function`, `export const … = () =>`, exported classes and
 | Exported-object method | `var api = module.exports = {}; api.fetch = function () {}` | `api.fetch` |
 | Object-literal export | `module.exports = { load, count() {}, first: function () {} }` | `load`, `count`, `first` |
 | Unnamed default export | `export default function () {}` | `default` |
+| Getter on the exported object | `Object.defineProperty(req, "fresh", { get: function () {} })`, or a call to a helper whose only statement is that `defineProperty` on its own parameters (`defineGetter(req, "fresh", function () {})`) | `req.fresh` |
 
 Seeing a function does not count it. A function made visible this way is counted as a
 behavior only when it is public (the same path, owner, name and public-entry rules as any
 other function; an entry file that hands a file out as `exports.name = require("./x")`
-makes that file public), is not documented `@private` / `@internal` by its own JSDoc, and
+makes that file public; in a library package, one not marked `"private": true`, so is every
+file its entry reaches through relative `import`, `export … from`, `require()` or `import()`,
+within that package, under the same folder rules (files under `helpers/`, `utils/` and similar
+folders stay out)), is not documented `@private` / `@internal` by its own JSDoc, and
 does not have a trivial body. A trivial body is empty, returns or stores a value
 unchanged, or passes its own parameters straight to a counted function in the same file.
 Anything that computes, compares or decides counts; when it is unclear, it counts. What
@@ -287,7 +291,7 @@ is not counted stays in the graph with `denominator_reason_code` `trivial_body` 
 
 Shapes the analyzer recognises but does not map are listed, per file, under
 `analysis.not_supported` in `graph.json` (for example a getter set up through a helper
-function, a property whose name is built at run time, a function attached to an exported
+function that does more than define it, a property whose name is built at run time, a function attached to an exported
 function, or an unnamed `module.exports = function () {}`), and `opro analyze` prints
 one summary line for them. They are disclosed, not silently missing.
 

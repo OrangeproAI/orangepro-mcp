@@ -285,6 +285,37 @@ export function extractImports(file: string): ExtractedImport[] {
   return imports;
 }
 
+/** The `imported` name of a `require` binding to a whole module (`var make = require("./make")`). */
+export const WHOLE_MODULE_EXPORT = "module.exports";
+
+/**
+ * The top-level function, class or const a file hands out as its whole module: exactly one
+ * `module.exports = name` anywhere in the file, written as a top-level statement, with `name`
+ * declared once at the top level. Anything else (no write, two writes, a value that is not a
+ * plain name) gives null, so a call through the module is never guessed.
+ */
+export function wholeModuleExportName(sf: ts.SourceFile): string | null {
+  const isModuleExports = (e: ts.Expression): boolean =>
+    ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "module" && e.name.text === "exports";
+  let writes = 0;
+  const scan = (n: ts.Node): void => {
+    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment && isModuleExports(n.left)) writes++;
+    ts.forEachChild(n, scan);
+  };
+  scan(sf);
+  if (writes !== 1) return null;
+  let name: string | null = null;
+  const declared = new Map<string, number>();
+  for (const st of sf.statements) {
+    if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name) declared.set(st.name.text, (declared.get(st.name.text) ?? 0) + 1);
+    if (ts.isVariableStatement(st)) for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) declared.set(d.name.text, (declared.get(d.name.text) ?? 0) + 1);
+    if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken && isModuleExports(st.expression.left) && ts.isIdentifier(st.expression.right)) {
+      name = st.expression.right.text;
+    }
+  }
+  return name && declared.get(name) === 1 ? name : null;
+}
+
 /**
  * Names bound by module-level `var a = require("x").a` and `const { a, b: c } = require("x")`,
  * by the `require` call. A name declared twice or assigned again anywhere in the file is left
@@ -307,7 +338,10 @@ function moduleRequireBindings(sf: ts.SourceFile): Map<ts.Node, ImportBinding[]>
       declareName(d.name);
       const init = d.initializer;
       if (!init) continue;
-      if (ts.isIdentifier(d.name) && ts.isPropertyAccessExpression(init) && ts.isIdentifier(init.name) && isRequireCall(init.expression)) {
+      if (ts.isIdentifier(d.name) && isRequireCall(init)) {
+        // `var make = require("./make")`: the binding is the whole module, resolved through its `module.exports = name`.
+        found.push({ call: init, binding: { local: d.name.text, imported: WHOLE_MODULE_EXPORT } });
+      } else if (ts.isIdentifier(d.name) && ts.isPropertyAccessExpression(init) && ts.isIdentifier(init.name) && isRequireCall(init.expression)) {
         found.push({ call: init.expression, binding: { local: d.name.text, imported: init.name.text } });
       } else if (ts.isObjectBindingPattern(d.name) && isRequireCall(init)) {
         for (const el of d.name.elements) {
