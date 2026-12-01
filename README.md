@@ -476,7 +476,7 @@ This repository is the free local tool. The [OrangePro platform](https://orangep
 - team dashboards.
 
 ## Contributing
-Start with the [contributor guide](CONTRIBUTING.md) for a keyless setup, a quick test, and the PR checklist. A small regression fixture or a clearer setup step is a good first contribution. Check [open issues](https://github.com/OrangeproAI/orangepro-mcp/issues) before starting.
+Start with the [contributor guide](https://github.com/OrangeproAI/orangepro-mcp/blob/main/CONTRIBUTING.md) for a keyless setup, a quick test, and the PR checklist. A small regression fixture or a clearer setup step is a good first contribution. Check [open issues](https://github.com/OrangeproAI/orangepro-mcp/issues) before starting.
 
 ---
 
