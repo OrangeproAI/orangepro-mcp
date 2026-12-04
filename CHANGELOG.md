@@ -2,6 +2,22 @@
 
 Dates below are America/Los_Angeles (Pacific Time), converted from the npm publish timestamp (`npm view <package> time`) or from a cited GitHub release. This file covers `@orangepro/mcp-server` and `@orangepro/orangepro-mcp`. It includes only versions and dates that were verified, and it does not invent release notes. For versions that already have official notes in the repo or on GitHub, those notes are summarized or linked.
 
+## 0.2.63 — 2026-12-04
+
+Official notes: [docs/releases/0.2.63.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.63/docs/releases/0.2.63.md). GitHub release: [v0.2.63](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.63).
+
+From the official 0.2.63 notes:
+
+- More of a JavaScript or TypeScript codebase is seen, counted and linked: library functions reached from a package's entry, getters, functions attached to an exported function, an unnamed `module.exports = function`, calls in local declarations and through `require` names, supertest route links, and non-exported helpers followed to their public callers.
+- The proof chain runs Vitest, Jest and Node's own test runner as well as Mocha; installs with npm, pnpm or yarn; works in workspaces and can build each copy after the fault.
+- Runs Node's own test runner (node --test, tsx --test) on Node 22; says when no supported test runner is found.
+- Finer verdicts: each failing test is judged by itself, and a test process that did not end never gives a missed or gap result.
+- An approved expected behavior is tied to the function's exact bytes, not its rank.
+- Add-on interface 1.1: a fault given as its own edit, ranked candidates, and where an expected behavior came from.
+- Removed the unused hosted-server code; the published packages are unchanged.
+- `cross-spawn` 7.0.6 → 7.1.2 (a Windows-only critical advisory). The npm homepage is https://orangepro.ai.
+- The first run after upgrading is a full run: analyzer v18, report data 9.
+
 ## 0.2.62 — 2026-11-20
 
 Official notes: [docs/releases/0.2.62.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.62/docs/releases/0.2.62.md). GitHub release: [v0.2.62](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.62).
