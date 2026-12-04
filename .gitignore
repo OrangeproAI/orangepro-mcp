@@ -26,3 +26,7 @@ private/
 fix-brief.md
 *.pem
 *.key
+
+# Generated ChatGPT desktop plugin and bundled runtime
+/build/openai-plugin/
+/build/.openai-plugin.*/

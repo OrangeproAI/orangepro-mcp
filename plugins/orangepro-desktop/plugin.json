@@ -1,0 +1,27 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "orangepro-desktop",
+  "version": "0.1.0",
+  "description": "Find test gaps in merged code and inspect local test evidence.",
+  "author": { "name": "OrangePro" },
+  "homepage": "https://orangepro.ai",
+  "repository": "https://github.com/OrangeproAI/orangepro-mcp",
+  "license": "MIT",
+  "keywords": ["orangepro", "mcp", "testing", "post-merge"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "OrangePro",
+        "shortDescription": "Find test gaps in merged code.",
+        "longDescription": "Analyze a local merged checkout, rank test gaps, and inspect evidence before running an explicitly approved proof. The first scan needs no model key.",
+        "developerName": "OrangePro",
+        "category": "Productivity",
+        "capabilities": ["Interactive"],
+        "websiteURL": "https://orangepro.ai",
+        "composerIcon": "./assets/orangepro.svg",
+        "logo": "./assets/orangepro.svg",
+        "defaultPrompt": ["Scan this merged checkout with OrangePro and show the top test gap without using AI."]
+      }
+    }
+  }
+}
