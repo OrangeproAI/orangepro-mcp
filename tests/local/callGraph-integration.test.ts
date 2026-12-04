@@ -3,7 +3,6 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { analyzeRepo } from "../../src/local/analyze/analyzer.js";
-import { medusaGeneratedMethodNames } from "../../src/local/analyze/callGraph.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -34,20 +33,6 @@ const frameworkDerivedEdges = (root: string) =>
   analyzeRepo(root, { readContent: true }).edges.filter((e) => e.relationship_type === "CALLS" && e.evidence_strength === "framework-derived");
 
 describe("call graph — exact-resolved CALLS edges (Layer 1, PR 1)", () => {
-  it("derives Medusa generated service method names from model keys", () => {
-    expect(medusaGeneratedMethodNames("Cart")).toEqual([
-      "retrieveCart",
-      "listCarts",
-      "listAndCountCarts",
-      "deleteCarts",
-      "softDeleteCarts",
-      "restoreCarts",
-      "createCarts",
-      "updateCarts"
-    ]);
-    expect(medusaGeneratedMethodNames("LineItem")).toContain("listLineItems");
-  });
-
   it("emits a same-file CALLS edge between two emitted symbols", () => {
     const root = repo({ "src/a.ts": "export function helper() { return 1; }\nexport function run() { return helper(); }\n" });
     expect(callEdges(root)).toContain("sym:src/a.ts#run -> sym:src/a.ts#helper");
@@ -206,7 +191,7 @@ describe("call graph — exact-resolved CALLS edges (Layer 1, PR 1)", () => {
     expect(callEdges(root)).toContain("sym:src/order.ts#OrderService.run -> sym:src/cart.ts#CartService.create");
   });
 
-  it("resolves injected calls from Medusa-style type-alias dependency destructuring through barrels", () => {
+  it("resolves injected calls from type-alias dependency destructuring through barrels", () => {
     const root = repo({
       "src/services/cart.ts": "export class CartService { create() { return 1; } }\n",
       "src/services/index.ts": "export { CartService } from './cart';\n",
@@ -271,48 +256,9 @@ describe("call graph — exact-resolved CALLS edges (Layer 1, PR 1)", () => {
     expect(callEdges(root)).toEqual([]);
   });
 
-  it("emits framework-derived virtual symbols and edges for Medusa generated services", () => {
-    const root = repo({
-      "src/cart.ts": [
-        "declare function MedusaService(models: unknown): new (...args: any[]) => {};",
-        "class Cart {}",
-        "export class CartModuleService extends MedusaService({ Cart }) {}",
-        "export class OrderService {",
-        "  constructor(private cartService_: IMedusaInternalService<any>) {}",
-        "  run() { return this.cartService_.create({}); }",
-        "}",
-        "interface IMedusaInternalService<T> { create(data: unknown): T }"
-      ].join("\n")
-    });
-    const fragment = analyzeRepo(root, { readContent: true });
-    expect(fragment.nodes.find((n) => n.external_id === "sym:src/cart.ts#CartModuleService.createCarts")).toEqual(expect.objectContaining({
-      kind: "CodeSymbol",
-      evidence_strength: "framework-derived",
-      denominator_eligible: false,
-      properties: expect.objectContaining({
-        origin: "framework-derived",
-        synthesized: true,
-        model_key: "Cart",
-        method_base: "create"
-      })
-    }));
-    expect(frameworkDerivedEdges(root)).toEqual([
-      expect.objectContaining({
-        from_external_id: "sym:src/cart.ts#OrderService.run",
-        to_external_id: "sym:src/cart.ts#CartModuleService.createCarts",
-        evidence_strength: "framework-derived",
-        properties: expect.objectContaining({
-          call_via: "framework-derived",
-          origin: "medusa-generated-service",
-          resolution: "medusa_unique_registration",
-          model_key: "Cart",
-          method_base: "create"
-        })
-      })
-    ]);
-  });
-
-  it("does not change the hard CALLS set when adding Medusa framework-derived edges", () => {
+  it("invents no methods for a class built from a factory call, and draws no link to them", () => {
+    // A library-specific factory (`extends Factory({ Cart })`) whose generated method names only
+    // that library knows: the kit has no general way to name them, so it adds nothing.
     const root = repo({
       "src/cart.ts": [
         "declare function MedusaService(models: unknown): new (...args: any[]) => {};",
@@ -327,27 +273,12 @@ describe("call graph — exact-resolved CALLS edges (Layer 1, PR 1)", () => {
       ].join("\n")
     });
     const fragment = analyzeRepo(root, { readContent: true });
+    expect(fragment.nodes.filter((n) => n.external_id.startsWith("sym:src/cart.ts#CartModuleService.")).map((n) => n.external_id)).toEqual([]);
+    expect(fragment.nodes.some((n) => n.properties.synthesized === true)).toBe(false);
+    expect(frameworkDerivedEdges(root)).toEqual([]);
     expect(fragment.edges.filter((e) => e.relationship_type === "CALLS" && e.evidence_strength === "hard").map((e) => `${e.from_external_id} -> ${e.to_external_id}`)).toEqual([
       "sym:src/cart.ts#OrderService.run -> sym:src/cart.ts#OrderService.helper"
     ]);
-    expect(fragment.edges.filter((e) => e.relationship_type === "CALLS" && e.evidence_strength === "framework-derived")).toHaveLength(1);
-  });
-
-  it("skips framework-derived edges when Medusa generated service registration is ambiguous", () => {
-    const root = repo({
-      "src/cart.ts": [
-        "declare function MedusaService(models: unknown): new (...args: any[]) => {};",
-        "class Cart {}",
-        "export class CartModuleService extends MedusaService({ Cart }) {}",
-        "export class OtherCartModuleService extends MedusaService({ Cart }) {}",
-        "export class OrderService {",
-        "  constructor(private cartService_: IMedusaInternalService<any>) {}",
-        "  run() { return this.cartService_.create({}); }",
-        "}",
-        "interface IMedusaInternalService<T> { create(data: unknown): T }"
-      ].join("\n")
-    });
-    expect(frameworkDerivedEdges(root)).toEqual([]);
   });
 
   it("emits zero framework-derived edges for a plain Nest-style fixture", () => {

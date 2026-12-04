@@ -109,14 +109,6 @@ function moduleCollectionBindings(sf: ts.SourceFile): Set<string> {
   return out;
 }
 
-export interface MedusaGeneratedService {
-  className: string;
-  modelKeys: string[];
-  methods: string[];
-}
-
-export const MEDUSA_INTERNAL_SERVICE_TYPE = "__medusa_internal_service__";
-
 const MAX_CALLS_PER_FILE = 2000;
 
 type FnLike =
@@ -243,16 +235,8 @@ function simpleTypeName(type: ts.TypeNode | undefined): string | null {
   return type.typeName.text;
 }
 
-function medusaInternalServiceTypeName(type: ts.TypeNode | undefined): string | null {
-  if (!type || !ts.isTypeReferenceNode(type)) return null;
-  const name = type.typeName;
-  if (ts.isIdentifier(name) && name.text === "IMedusaInternalService") return MEDUSA_INTERNAL_SERVICE_TYPE;
-  if (ts.isQualifiedName(name) && name.right.text === "IMedusaInternalService") return MEDUSA_INTERNAL_SERVICE_TYPE;
-  return null;
-}
-
 function injectableTypeName(type: ts.TypeNode | undefined): string | null {
-  return simpleTypeName(type) ?? medusaInternalServiceTypeName(type);
+  return simpleTypeName(type);
 }
 
 function hasParameterPropertyModifier(param: ts.ParameterDeclaration): boolean {
@@ -362,106 +346,6 @@ function collectInjectedFieldsByClass(sf: ts.SourceFile): Map<string, Map<string
     if (!ts.isClassDeclaration(node) || !node.name) return;
     const fields = collectInjectedFields(node, interfaces);
     if (fields.size > 0) out.set(node.name.text, fields);
-  });
-  return out;
-}
-
-export const MEDUSA_GENERATED_METHOD_BASES = ["retrieve", "list", "listAndCount", "delete", "softDelete", "restore", "create", "update"] as const;
-export type MedusaGeneratedMethodBase = (typeof MEDUSA_GENERATED_METHOD_BASES)[number];
-
-function upperCaseFirst(value: string): string {
-  return value ? `${value[0].toUpperCase()}${value.slice(1)}` : value;
-}
-
-function pluralizeModelKey(value: string): string {
-  if (/[sxz]$/i.test(value) || /(?:ch|sh)$/i.test(value)) return `${value}es`;
-  if (/[^aeiou]y$/i.test(value)) return `${value.slice(0, -1)}ies`;
-  return `${value}s`;
-}
-
-export function medusaGeneratedMethodNames(modelKey: string): string[] {
-  return MEDUSA_GENERATED_METHOD_BASES.map((base) => medusaGeneratedMethodName(modelKey, base));
-}
-
-export function medusaGeneratedMethodName(modelKey: string, base: MedusaGeneratedMethodBase): string {
-  const singular = upperCaseFirst(modelKey);
-  const plural = upperCaseFirst(pluralizeModelKey(modelKey));
-  return `${base}${base === "retrieve" ? singular : plural}`;
-}
-
-function modelKeysFromObjectLiteral(expr: ts.ObjectLiteralExpression): string[] | null {
-  const keys: string[] = [];
-  for (const prop of expr.properties) {
-    if (!ts.isPropertyAssignment(prop) && !ts.isShorthandPropertyAssignment(prop)) return null;
-    if (ts.isPropertyAssignment(prop)) {
-      if (prop.name && ts.isIdentifier(prop.name)) keys.push(prop.name.text);
-      else if (prop.name && ts.isStringLiteral(prop.name) && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(prop.name.text)) keys.push(prop.name.text);
-      else return null;
-    } else {
-      keys.push(prop.name.text);
-    }
-  }
-  return keys;
-}
-
-function constObjectModelMaps(sf: ts.SourceFile): Map<string, string[]> {
-  const out = new Map<string, string[]>();
-  ts.forEachChild(sf, (node) => {
-    if (!ts.isVariableStatement(node)) return;
-    for (const decl of node.declarationList.declarations) {
-      if (!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isObjectLiteralExpression(decl.initializer)) continue;
-      const keys = modelKeysFromObjectLiteral(decl.initializer);
-      if (keys) out.set(decl.name.text, keys);
-    }
-  });
-  return out;
-}
-
-function medusaServiceCall(expr: ts.Expression): ts.CallExpression | null {
-  if (!ts.isCallExpression(expr)) return null;
-  const callee = expr.expression;
-  if (ts.isIdentifier(callee) && callee.text === "MedusaService") return expr;
-  if (
-    ts.isPropertyAccessExpression(callee) &&
-    callee.name.text === "MedusaService" &&
-    ts.isIdentifier(callee.expression) &&
-    callee.expression.text === "ModulesSdkUtils"
-  ) {
-    return expr;
-  }
-  return null;
-}
-
-function modelKeysFromExpr(expr: ts.Expression, constModels: ReadonlyMap<string, string[]>): string[] | null {
-  if (ts.isObjectLiteralExpression(expr)) return modelKeysFromObjectLiteral(expr);
-  if (ts.isIdentifier(expr)) return constModels.get(expr.text) ?? null;
-  return null;
-}
-
-export function extractMedusaGeneratedServices(content: string, tsx: boolean): MedusaGeneratedService[] {
-  const sf = ts.createSourceFile(
-    tsx ? "generated.tsx" : "generated.ts",
-    content,
-    ts.ScriptTarget.Latest,
-    true,
-    tsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-  );
-  const constModels = constObjectModelMaps(sf);
-  const out: MedusaGeneratedService[] = [];
-  ts.forEachChild(sf, (node) => {
-    if (!ts.isClassDeclaration(node) || !node.name || !node.heritageClauses) return;
-    for (const clause of node.heritageClauses) {
-      if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
-      for (const type of clause.types) {
-        const call = medusaServiceCall(type.expression);
-        const arg = call?.arguments[0];
-        if (!arg) continue;
-        const modelKeys = modelKeysFromExpr(arg, constModels);
-        if (!modelKeys || modelKeys.length === 0) continue;
-        const methods = [...new Set(modelKeys.flatMap(medusaGeneratedMethodNames))];
-        out.push({ className: node.name.text, modelKeys, methods });
-      }
-    }
   });
   return out;
 }

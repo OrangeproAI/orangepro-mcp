@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { OPRO_DIR } from "./boundary.js";
 import { dynamicProofSpikePath } from "./operations.js";
 
-export const CHAIN_RUNNERS = ["mocha", "vitest", "jest"] as const;
+export const CHAIN_RUNNERS = ["mocha", "vitest", "jest", "node:test"] as const;
 export type ChainRunnerName = (typeof CHAIN_RUNNERS)[number];
 
 /** What the fixture's suite command gives a stage: the runner, its allowed options, and the whole suite's paths. */
@@ -27,6 +27,8 @@ export const MOCHA_REPORTER_TARGET = `${OPRO_MOUNT}/mocha-reporter.cjs`;
 const VITEST_REPORTER_TARGET = `${OPRO_MOUNT}/vitest-reporter.mjs`;
 const JEST_REPORTER_TARGET = `${OPRO_MOUNT}/jest-reporter.cjs`;
 const VITE_LOADER_TARGET = `${OPRO_MOUNT}/vite-loader.mjs`;
+const NODE_TEST_REPORTER_TARGET = `${OPRO_MOUNT}/node-test-reporter.mjs`;
+const TSX_CHECK_TARGET = `${OPRO_MOUNT}/tsx-check.mjs`;
 
 export const MOCHA_ENTRY = "node_modules/mocha/bin/mocha.js";
 // Mocha would otherwise also read the repository's .mocharc* and package.json "mocha" key, which can add
@@ -35,8 +37,13 @@ export const MOCHA_NO_REPO_CONFIG = ["--no-config", "--no-package"];
 const VITEST_ENTRY = "node_modules/vitest/vitest.mjs";
 const JEST_ENTRY = "node_modules/jest/bin/jest.js";
 
-const ENTRY: Record<ChainRunnerName, string> = { mocha: MOCHA_ENTRY, vitest: VITEST_ENTRY, jest: JEST_ENTRY };
-const DISPLAY: Record<ChainRunnerName, string> = { mocha: "Mocha", vitest: "Vitest", jest: "Jest" };
+/** The loader a `node --test` suite may name: the project's own tsx, for TypeScript test files. */
+const TSX_ENTRY = "node_modules/tsx/package.json";
+const ENTRY: Record<Exclude<ChainRunnerName, "node:test">, string> = { mocha: MOCHA_ENTRY, vitest: VITEST_ENTRY, jest: JEST_ENTRY };
+const DISPLAY: Record<ChainRunnerName, string> = { mocha: "Mocha", vitest: "Vitest", jest: "Jest", "node:test": "node:test" };
+/** The Node majors a `node --test` stage was built and measured on: the runner is Node itself. */
+const NODE_TEST_MAJORS = [22];
+const usesTsx = (plan: RunnerPlan): boolean => plan.name === "node:test" && plan.options.includes("--import");
 /** The major versions each new runner's stage was built and measured on. Mocha is taken as installed, as before. */
 const SUPPORTED_MAJORS: Partial<Record<ChainRunnerName, number[]>> = { vitest: [4, 5], jest: [30] };
 
@@ -124,6 +131,59 @@ function configuredPlan(
   return { name, options, operands };
 }
 
+/**
+ * A `node --test` suite command: `node --test …`, `node --import tsx --test …` or `tsx --test …` (the
+ * same thing). `--test` must be there: a test file run by itself shares one process with whatever
+ * reports it. The only loader is the project's own tsx; the only other option is how many files run
+ * at once. The option that runs test files inside the runner's own process is refused by name.
+ */
+function nodeTestPlan(expanded: string[], refuse: Refuse): RunnerPlan {
+  const viaTsx = expanded[0] === "tsx";
+  let tsx = viaTsx;
+  let test = false;
+  let concurrency: string | null = null;
+  const operands: string[] = [];
+  const allowed = "--test, --import tsx, --test-concurrency";
+  for (let i = 1; i < expanded.length; i++) {
+    let part = expanded[i] as string;
+    if (!part.startsWith("-")) {
+      if (!test) return refuse(`${expanded[0]} ${part} runs a file by itself, with no --test: a probe runs node:test files only through \`node --test\`, which keeps each test file in a process of its own.`);
+      if (!insideRepoPath(part)) refuse(`the test path ${part} is not inside the repository.`);
+      operands.push(part);
+      continue;
+    }
+    let value: string | undefined;
+    const eq = part.indexOf("=");
+    if (eq > 0) {
+      value = part.slice(eq + 1);
+      part = part.slice(0, eq);
+    }
+    if (part === "--test" && value === undefined) {
+      test = true;
+      continue;
+    }
+    if (part === "--experimental-test-isolation" || part === "--test-isolation") {
+      return refuse(`${part} is refused: it can run test files inside the runner's own process, where nothing separates a test from the report about it.`);
+    }
+    if (part !== "--import" && part !== "--test-concurrency") return refuse(`${part} is not an option a probe takes from the repository for node:test (allowed: ${allowed}).`);
+    if (value === undefined) {
+      value = expanded[i + 1];
+      i++;
+    }
+    if (typeof value !== "string" || value === "" || value.startsWith("-")) return refuse(`${part} has no value.`);
+    if (part === "--import") {
+      if (value !== "tsx") return refuse(`--import ${value} is not a loader a probe runs: the only one is the project's own tsx.`);
+      tsx = true;
+    } else {
+      if (!/^[1-9]\d{0,2}$/.test(value)) return refuse(`--test-concurrency ${value} is not a whole number of files.`);
+      concurrency = value;
+    }
+  }
+  if (!test) return refuse(`the fixture's commands.full_suite_expanded starts with \`${expanded[0]}\` and has no --test: a probe runs node:test files only through \`node --test\`.`);
+  if (tsx && operands.length === 0) return refuse("a node:test suite that loads TypeScript through tsx must name its test files or patterns.");
+  return { name: "node:test", options: [...(tsx ? ["--import", "tsx"] : []), ...(concurrency ? ["--test-concurrency", concurrency] : [])], operands };
+}
+
 const VITEST_RULES = {
   paths: new Set(["--config", "--dir"]),
   names: new Set(["--project"]),
@@ -156,31 +216,44 @@ export function runnerPlanOf(expanded: unknown, refuse: Refuse): RunnerPlan {
       return configuredPlan("vitest", words, refuse, VITEST_RULES);
     case "jest":
       return configuredPlan("jest", words, refuse, JEST_RULES);
+    case "node":
+    case "tsx":
+      return nodeTestPlan(words, refuse);
     default:
-      return refuse(`the fixture's commands.full_suite_expanded starts with \`${words[0]}\`; the runners a probe can run are ${CHAIN_RUNNERS.join(", ")}.`);
+      return refuse(`the fixture's commands.full_suite_expanded starts with \`${words[0]}\`; the runners a probe can run are mocha, vitest, jest and node:test (node --test, tsx --test).`);
   }
 }
 
 // ── what is installed ────────────────────────────────────────────────────────────
 
 /** The runner's installed version in the checkout's own node_modules, or why it cannot be used. */
-export function installedRunner(sourceRoot: string, plan: RunnerPlan): { version: string } | { problem: string } {
-  const pkgFile = join(sourceRoot, "node_modules", plan.name, "package.json");
-  if (!existsSync(join(sourceRoot, ENTRY[plan.name])) || !existsSync(pkgFile)) return { problem: `${sourceRoot} has no node_modules/${plan.name}: install the fixture first (inside the boundary).` };
+export function installedRunner(sourceRoot: string, plan: RunnerPlan, imageNode?: string | null): { version: string } | { problem: string } {
+  if (plan.name === "node:test") {
+    // The runner is the Node of the fixture's image; nothing is installed for it but the loader, when one is named.
+    const major = /^v(\d+)\./.exec(String(imageNode ?? ""))?.[1];
+    if (!major) return { problem: "a node:test fixture must say which Node its image holds (environment.node, like v22.23.3): the runner is Node itself." };
+    if (!NODE_TEST_MAJORS.includes(Number(major))) return { problem: `the fixture's image holds Node ${String(imageNode).slice(1)}; a probe runs node:test on Node ${NODE_TEST_MAJORS.join(" and ")} only.` };
+    if (usesTsx(plan) && !existsSync(join(sourceRoot, TSX_ENTRY))) return { problem: `${sourceRoot} has no node_modules/tsx: install the fixture first (inside the boundary).` };
+    return { version: String(imageNode).slice(1) };
+  }
+  const name = plan.name;
+  const pkgFile = join(sourceRoot, "node_modules", name, "package.json");
+  if (!existsSync(join(sourceRoot, ENTRY[name])) || !existsSync(pkgFile)) return { problem: `${sourceRoot} has no node_modules/${plan.name}: install the fixture first (inside the boundary).` };
   let version = "unknown";
   try {
     version = String((JSON.parse(readFileSync(pkgFile, "utf8")) as { version?: unknown }).version ?? "unknown");
   } catch {
     version = "unknown";
   }
-  const majors = SUPPORTED_MAJORS[plan.name];
+  const majors = SUPPORTED_MAJORS[name];
   if (majors && !majors.includes(Number(version.split(".")[0]))) {
     return { problem: `${sourceRoot} has ${DISPLAY[plan.name]} ${version} installed; a probe runs ${DISPLAY[plan.name]} ${majors.join(" and ")} only.` };
   }
   return { version };
 }
 
-export const runnerEntryExists = (sourceRoot: string, plan: RunnerPlan): boolean => existsSync(join(sourceRoot, ENTRY[plan.name]));
+export const runnerEntryExists = (sourceRoot: string, plan: RunnerPlan): boolean =>
+  plan.name === "node:test" ? !usesTsx(plan) || existsSync(join(sourceRoot, TSX_ENTRY)) : existsSync(join(sourceRoot, ENTRY[plan.name]));
 
 // ── the command lines ────────────────────────────────────────────────────────────
 
@@ -237,6 +310,9 @@ export function testArgv(plan: RunnerPlan, files: string[] | null, version?: str
         "--workerIdleMemoryLimit=64G",
         ...(files ? ["--runTestsByPath", ...paths] : paths)
       ];
+    case "node:test":
+      // Each test file runs in a process of its own (the default, never changed); OrangePro's reporter is the only one.
+      return ["node", ...plan.options, "--test", "--test-reporter", NODE_TEST_REPORTER_TARGET, "--test-reporter-destination", "stdout", ...paths];
   }
 }
 
@@ -249,6 +325,8 @@ const configOf = (plan: RunnerPlan): string[] => {
 export function syntaxArgv(plan: RunnerPlan, targetPosix: string): string[] {
   // A Vitest project's file goes through the project's own Vite: `node --check` cannot read TypeScript.
   if (plan.name === "vitest") return ["node", VITE_LOADER_TARGET, "--check", targetPosix, ...configOf(plan)];
+  // A file the project's tsx loads is read the way tsx reads it: `node --check` cannot read TypeScript.
+  if (usesTsx(plan)) return ["node", TSX_CHECK_TARGET, targetPosix];
   return ["node", "--check", targetPosix];
 }
 
@@ -257,7 +335,7 @@ export const witnessTarget = (plan: RunnerPlan): string => `${OPRO_MOUNT}/witnes
 
 export function witnessArgv(plan: RunnerPlan): string[] {
   if (plan.name === "vitest") return ["node", VITE_LOADER_TARGET, "--run", witnessTarget(plan), ...configOf(plan)];
-  return ["node", witnessTarget(plan)];
+  return ["node", ...(usesTsx(plan) ? ["--import", "tsx"] : []), witnessTarget(plan)];
 }
 
 // ── OrangePro's own files in the container ───────────────────────────────────────
@@ -276,6 +354,11 @@ export function runnerMounts(plan: RunnerPlan): Array<{ source: string; target: 
       ];
     case "jest":
       return [{ source: spike("chain-jest-reporter.cjs"), target: JEST_REPORTER_TARGET, role: "<reporter>" }];
+    case "node:test":
+      return [
+        { source: spike("node-test-reporter.mjs"), target: NODE_TEST_REPORTER_TARGET, role: "<reporter>" },
+        ...(usesTsx(plan) ? [{ source: spike("chain-tsx-check.mjs"), target: TSX_CHECK_TARGET, role: "<loader>" }] : [])
+      ];
   }
 }
 

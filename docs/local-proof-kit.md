@@ -274,11 +274,15 @@ Besides `export function`, `export const … = () =>`, exported classes and
 | Exported-object method | `var api = module.exports = {}; api.fetch = function () {}` | `api.fetch` |
 | Object-literal export | `module.exports = { load, count() {}, first: function () {} }` | `load`, `count`, `first` |
 | Unnamed default export | `export default function () {}` | `default` |
+| Getter on the exported object | `Object.defineProperty(req, "fresh", { get: function () {} })`, or a call to a helper whose only statement is that `defineProperty` on its own parameters (`defineGetter(req, "fresh", function () {})`) | `req.fresh` |
 
 Seeing a function does not count it. A function made visible this way is counted as a
 behavior only when it is public (the same path, owner, name and public-entry rules as any
 other function; an entry file that hands a file out as `exports.name = require("./x")`
-makes that file public), is not documented `@private` / `@internal` by its own JSDoc, and
+makes that file public; in a library package, one not marked `"private": true`, so is every
+file its entry reaches through relative `import`, `export … from`, `require()` or `import()`,
+within that package, under the same folder rules (files under `helpers/`, `utils/` and similar
+folders stay out)), is not documented `@private` / `@internal` by its own JSDoc, and
 does not have a trivial body. A trivial body is empty, returns or stores a value
 unchanged, or passes its own parameters straight to a counted function in the same file.
 Anything that computes, compares or decides counts; when it is unclear, it counts. What
@@ -287,7 +291,7 @@ is not counted stays in the graph with `denominator_reason_code` `trivial_body` 
 
 Shapes the analyzer recognises but does not map are listed, per file, under
 `analysis.not_supported` in `graph.json` (for example a getter set up through a helper
-function, a property whose name is built at run time, a function attached to an exported
+function that does more than define it, a property whose name is built at run time, a function attached to an exported
 function, or an unnamed `module.exports = function () {}`), and `opro analyze` prints
 one summary line for them. They are disclosed, not silently missing.
 
@@ -352,8 +356,9 @@ that describes how the repository runs its tests and in which container, and the
   checkout is not changed. It needs Docker and an installed checkout (the fixture's test runner in `node_modules`).
 
   **Which test runner.** The first word of the fixture's `commands.full_suite_expanded` names it:
-  `mocha`, `vitest` (versions 4 and 5) or `jest` (version 30). Anything else is refused by name, and
-  so is a runner that is named but not installed.
+  `mocha`, `vitest` (versions 4 and 5), `jest` (version 30), or `node` / `tsx` with `--test` for
+  Node's own runner, `node:test` (on Node 22). Anything else is refused by name, and so is a runner
+  that is named but not installed.
   - Mocha runs with the fixture's options only, never the repository's own `.mocharc`.
   - Vitest and Jest load the repository's own config, since their projects do not run without it. Over
     it the stage forces: one try per test, no stop at the first failure, no coverage, an empty run
@@ -371,6 +376,30 @@ that describes how the repository runs its tests and in which container, and the
   - A new test is one added `it(…)` call (on Vitest and Jest, `it(…)` or `test(…)`), a statement of
     its own. A new row in a table of cases is refused, and so are `.each`, `.todo`, `.fails`,
     `.skipIf`, `.retry` and the runner's helper object (`vi`, `jest`) on the added lines.
+  - `node:test`: the fixture's command is `node --test …`, `node --import tsx --test …` or
+    `tsx --test …` (the same thing). `--test` must be there: a test file run by itself
+    (`node test/file.js`) is refused, because then nothing separates a test from the report about
+    it. The only loader is the project's own tsx, and the only other option taken is
+    `--test-concurrency`; the option that runs test files inside the runner's own process is
+    refused by name. Each test file runs in a process of its own and OrangePro's reporter in the
+    runner's, where it signs the one report. The runner's version is the Node version of the
+    fixture's image, so a `node:test` fixture must give `environment.node`; a major other than 22
+    is refused until it is measured. The checkout still needs its `node_modules` folder.
+    - A test left unfinished when its file ends ("cancelled") is a failure that is not at an
+      assertion: never a pass, and never a catch by itself. Node's own per-test time limit is read
+      as the runner's time-out, so the repeat rule above applies to it.
+    - A test file whose process ends before it reports any test is a failure of the file, and the
+      runner's totals then disagree with the report, which is no claim.
+    - A new test is one added `it(…)` or `test(…)` call with a title and a function that takes no
+      parameter. Options (`{ skip }`, `{ todo }`, `{ timeout }`), the test context (`t.test(…)`,
+      `t.mock`), `mock`, `.only`, `.skip` and `.todo` are refused.
+    - With tsx, the faulty file's syntax check uses the esbuild beside the project's tsx, and the
+      witness runs under `node --import tsx`.
+    - Known limits: a test file's process tells the runner its own results over a channel that is
+      not signed, and it runs as the same user as the reporter, so code written for the purpose can
+      read the reporter's memory through `/proc`. What a test prints never reaches the report, and
+      the key is not in a test's input, environment or arguments. `verify-test` says so in the
+      verdict's `limits`.
   - Known limits: Jest reports a failing `beforeAll` as a failure of each test under it, not as a
     hook failure, and does not report an error thrown after a test has finished.
   - A run with no `--tests` and `--full-suite` names its two test stages `original_suite` and
@@ -487,7 +516,9 @@ reviewer's action, then the limits and every stage. The checkout is not changed.
 `opro install-github-action --profile-from <folder>` shows, and with `--yes` writes, two things:
 `.github/workflows/orangepro-proof.yml` and `.orangepro/actions/` (the profile: which function, the
 approved expected behavior, the fault, the selected tests and the test to replay, with the frozen
-fixture manifest and lockfile). The workflow asks for `contents: read` only, uses no secret, keeps no
+fixture manifest and lockfile). The profile gives the fault either as `fault` (`<operator>@<byte offset>`)
+or as `fault_edit` (a file holding the fault as its own edit, the one `probe-fault --fault-edit` takes),
+never both. The workflow asks for `contents: read` only, uses no secret, keeps no
 token after checkout, pins every action to a commit and installs one pinned OrangePro version. It
 runs after a push to the base branch, or by hand with a merged commit and its previous base, and
 checks out the profile's branch and the commit to prove side by side. Nothing is committed or
@@ -590,6 +621,11 @@ delivery record (`orangepro-delivery-…`) and the report to share (`orangepro-r
 - the fault run the receipt names, and that run's allowlist;
 - that no line of the diagnostic fault is in the patch;
 - that the receipt was made by the same build.
+
+A PR is only ever opened in the named repository. Inside a workflow run, `--repo` must be the repository the
+run belongs to. GitHub must answer for exactly that repository, read before any write and again right before the PR
+is created; a renamed or moved repository, or any other, is `wrong_repository` and nothing is written. The PR's
+head is a branch of the same repository, and the read-back must show that repository as both base and head.
 
 Then it checks that `--base` still points at the proven merged commit, or at that commit plus only the files the
 installer owns (the workflow and `.orangepro/actions/`), as GitHub's compare API reports them. The code under the PR is

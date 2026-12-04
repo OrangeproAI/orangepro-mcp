@@ -251,7 +251,7 @@ export type DynamicProofRunner = (args: string[], opts?: { cwd?: string; scriptP
 };
 
 export type DynamicProofReplacementMode = "return-json" | "promise-json";
-export type DynamicProofTestRunner = "auto" | "vitest" | "jest" | "mocha" | "pytest";
+export type DynamicProofTestRunner = "auto" | "vitest" | "jest" | "mocha" | "node:test" | "pytest";
 
 export interface DynamicProofOptions {
   target_id?: string;
@@ -2262,8 +2262,8 @@ export function opDynamicProof(
     if (runner === "pytest") {
       throw new Error("prove --runner pytest requires a Python target.");
     }
-    if (runner !== "auto" && runner !== "vitest" && runner !== "jest" && runner !== "mocha") {
-      throw new Error("prove --runner must be one of: auto, vitest, jest, mocha.");
+    if (runner !== "auto" && runner !== "vitest" && runner !== "jest" && runner !== "mocha" && runner !== "node:test") {
+      throw new Error("prove --runner must be one of: auto, vitest, jest, mocha, node:test.");
     }
     if (opts.preview) {
       // The diff only: no test run, no ledger record.

@@ -8,7 +8,7 @@ import { hashString } from "../util/hash.js";
 import { slugify } from "../util/ids.js";
 import { loadIgnore, walkFilesWithMeta } from "../util/walk.js";
 import { AnalyzeFragment } from "../types.js";
-import { buildImportGraph, type GateMetrics } from "../resolve/importGraph.js";
+import { buildImportGraph, wholeModuleExportName, WHOLE_MODULE_EXPORT, type GateMetrics } from "../resolve/importGraph.js";
 import { walkBarrel } from "../resolve/barrelWalker.js";
 import { resetResolverCaches } from "../resolve/resolver.js";
 import { resetExportIndexCache } from "../resolve/exportIndex.js";
@@ -34,16 +34,7 @@ import { conventionSibling, isConventionLanguage } from "./linkage/conventions.j
 import { isBoilerplateSymbol, BOILERPLATE_REASON, DOCUMENTED_PRIVATE_REASON, NOT_EXPORTED_REASON, TRIVIAL_BODY_REASON } from "./boilerplate.js";
 import { entryFileReexports } from "./entryReexports.js";
 import type { NotSupportedEntry } from "./exportShapes.js";
-import {
-  extractCalls,
-  extractMedusaGeneratedServices,
-  MEDUSA_GENERATED_METHOD_BASES,
-  MEDUSA_INTERNAL_SERVICE_TYPE,
-  medusaGeneratedMethodName,
-  type MedusaGeneratedMethodBase,
-  type MedusaGeneratedService,
-  type RawCall
-} from "./callGraph.js";
+import { extractCalls, type RawCall } from "./callGraph.js";
 import { buildStructuralClusters } from "./clustering.js";
 import { applyRuntimeCoverage } from "./coverage.js";
 import { ParseCache } from "./parseCache.js";
@@ -135,9 +126,13 @@ interface ExportGate {
   counted: boolean;
   surfaceReason: string | null;
   publicApiEntry: boolean;
+  /** Public because a library package's entry reaches its file through imports (and nothing else made it public). */
+  libraryReach: boolean;
   /** Why it is not counted, most specific first. Empty when counted. */
   reasons: string[];
 }
+
+const LIBRARY_REACH_REASON = "Callable export reached through imports from a library package's public entry — countable library behavior.";
 
 function handlerSymbolCandidates(contract: BehaviorContract): string[] {
   if (!contract.handler) return [];
@@ -255,6 +250,12 @@ function cliEntrySymbols(content: string): Map<string, CliFramework> {
  * behavior.
  */
 interface PublicEntryPaths {
+  /**
+   * Files a library package's public entry reaches through relative imports (`import`, `export … from`,
+   * `require`, `import()`), within that package. Only packages not marked `"private": true` are
+   * libraries; an app's entry widens nothing.
+   */
+  reached: Set<string>;
   /** Public entry modules, including files handed out as `exports.name = require("./x")`. */
   entries: Set<string>;
   /** The same set without that CommonJS property rule — what 0.2.58 treats as public. */
@@ -297,11 +298,15 @@ function packagePublicEntryPaths(root: string, relPaths: string[]): PublicEntryP
     }
   };
 
-  for (const manifestPath of normalizedPaths) {
+  const librarySeeds: Array<{ file: string; packageDir: string }> = [];
+  for (const manifestPath of [...normalizedPaths].sort()) {
     if (path.posix.basename(manifestPath) !== "package.json") continue;
     const packageDir = path.posix.dirname(manifestPath) === "." ? "" : path.posix.dirname(manifestPath);
+    const before = new Set(entries);
+    let library = false;
     try {
       const manifest = JSON.parse(readFileSync(path.join(root, manifestPath), "utf8")) as Record<string, unknown>;
+      library = manifest.private !== true;
       const targets: string[] = [];
       for (const field of ["exports", "main", "module", "browser"]) collectTargets(manifest[field], targets);
       for (const target of targets) addCandidate(packageDir, target);
@@ -312,6 +317,7 @@ function packagePublicEntryPaths(root: string, relPaths: string[]): PublicEntryP
     for (const conventional of ["index", "src/index"]) {
       for (const extension of extensions) addCandidate(packageDir, `${conventional}${extension}`);
     }
+    if (library) for (const file of entries) if (!before.has(file)) librarySeeds.push({ file, packageDir });
   }
 
   // Public package entries are often zero-logic barrels. Follow only explicit,
@@ -385,7 +391,69 @@ function packagePublicEntryPaths(root: string, relPaths: string[]): PublicEntryP
     return entries;
   };
   const baseline = follow(false);
-  return { entries: follow(true), baseline, notFollowed };
+  return { entries: follow(true), baseline, notFollowed, reached: libraryReach(root, normalizedPaths, librarySeeds, extensions) };
+}
+
+/** Relative module specifiers a file loads at run time: imports, re-exports, `require`, `import()`. Type-only ones are skipped. */
+function runtimeRelativeSpecifiers(source: ts.SourceFile): string[] {
+  const out: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) {
+      if (!node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) out.push(node.moduleSpecifier.text);
+      return;
+    }
+    if (ts.isExportDeclaration(node)) {
+      if (!node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) out.push(node.moduleSpecifier.text);
+      return;
+    }
+    if (ts.isImportEqualsDeclaration(node)) {
+      const ref = node.moduleReference;
+      if (!node.isTypeOnly && ts.isExternalModuleReference(ref) && ts.isStringLiteral(ref.expression)) out.push(ref.expression.text);
+      return;
+    }
+    if (ts.isCallExpression(node) && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0])) {
+      const callee = node.expression;
+      if ((ts.isIdentifier(callee) && callee.text === "require") || callee.kind === ts.SyntaxKind.ImportKeyword) out.push(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return out.filter((spec) => spec.startsWith("."));
+}
+
+/** Every file a library package's entry reaches through relative run-time imports, kept inside that package. */
+function libraryReach(
+  root: string,
+  paths: ReadonlySet<string>,
+  seeds: ReadonlyArray<{ file: string; packageDir: string }>,
+  extensions: readonly string[]
+): Set<string> {
+  const reached = new Set<string>();
+  const visited = new Set<string>();
+  const queue = seeds.map((seed) => ({ ...seed }));
+  const inside = (file: string, packageDir: string): boolean => packageDir === "" || file.startsWith(`${packageDir}/`);
+  while (queue.length) {
+    const item = queue.shift()!;
+    const key = `${item.packageDir}\u0000${item.file}`;
+    if (visited.has(key)) continue;
+    visited.add(key);
+    reached.add(item.file);
+    let source: ts.SourceFile;
+    try {
+      source = ts.createSourceFile(item.file, readFileSync(path.join(root, item.file), "utf8"), ts.ScriptTarget.Latest, false, ts.ScriptKind.TSX);
+    } catch {
+      continue;
+    }
+    for (const spec of runtimeRelativeSpecifiers(source)) {
+      const base = path.posix.normalize(path.posix.join(path.posix.dirname(item.file), spec.split(/[?#]/, 1)[0]));
+      if (base === ".." || base.startsWith("../")) continue;
+      const withoutExt = base.replace(RUNTIME_SOURCE_EXT_RE, "");
+      const candidates = [base, ...extensions.map((e) => `${withoutExt}${e}`), ...extensions.map((e) => `${base}/index${e}`)];
+      const hit = candidates.find((candidate) => paths.has(candidate) && RUNTIME_SOURCE_EXT_RE.test(candidate));
+      if (hit && inside(hit, item.packageDir)) queue.push({ file: hit, packageDir: item.packageDir });
+    }
+  }
+  return reached;
 }
 
 const FLOW_LINK_STOPWORDS = new Set([
@@ -665,6 +733,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
   const literalKeysByFile = new Map<string, Map<string, string>>();
   const memberAliasesByFile = new Map<string, Map<string, string>>();
   const exportAliasesByFile = new Map<string, Map<string, string>>();
+  /** The symbol a file hands out as its whole module (`module.exports = name`), for `var x = require("./file")` calls. */
+  const wholeModuleExportByFile = new Map<string, string>();
   const notSupportedByFile = new Map<string, NotSupportedEntry[]>();
   const addToSetMap = (map: Map<string, Set<string>>, key: string, value: string): void => {
     const existing = map.get(key);
@@ -692,7 +762,6 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
   // Raw (caller, callee) call pairs per TS/JS code file, resolved after the
   // import graph is built (cross-file calls need its bindings + targets).
   const rawCallsByFile = new Map<string, RawCall[]>();
-  const medusaGeneratedServicesByFile = new Map<string, MedusaGeneratedService[]>();
   // Raw imports/calls for tree-sitter languages. Edges are emitted only after
   // every CodeSymbol exists, so endpoints are known and ambiguity can underlink.
   const nonTsStructureByFile = new Map<string, { language: string; structure: TreeSitterStructure }>();
@@ -1136,7 +1205,9 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
               : ((sym.aliases ?? []).map((alias) => behaviorSurfaceReason(file.relPath, alias, sym.member_of)).find((reason) => reason !== null) ?? null);
             const surfaceReason = base.surfaceReason ?? aliasReason;
             const publicApiEntry = !base.surfaceExclusionReason && publicEntryFiles.has(file.relPath);
-            const isPublic = sym.seen_by !== "local_helper" && (base.cliDenominatorOverride || surfaceReason !== null || publicApiEntry);
+            const reached = publicEntries.reached.has(file.relPath) && !base.surfaceExclusionReason;
+            const libraryReach = reached && !base.cliDenominatorOverride && surfaceReason === null && !publicApiEntry;
+            const isPublic = sym.seen_by !== "local_helper" && (base.cliDenominatorOverride || surfaceReason !== null || publicApiEntry || reached);
             // Already visible and still not public: 0.2.58's result stands, reason included.
             if (sym.seen_by === undefined && !isPublic) continue;
             const documentedPrivate = sym.documented_private === true;
@@ -1145,6 +1216,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
               counted: isPublic && !documentedPrivate && !trivial,
               surfaceReason,
               publicApiEntry,
+              libraryReach,
               reasons: [],
               documentedPrivate,
               trivial,
@@ -1191,6 +1263,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
               counted: gated.counted && !passesStraightOn,
               surfaceReason: gated.surfaceReason,
               publicApiEntry: gated.publicApiEntry,
+              libraryReach: gated.libraryReach,
               reasons
             });
           }
@@ -1211,7 +1284,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           const surfaceReason = gate ? (gate.counted ? gate.surfaceReason : null) : base.surfaceReason;
           const publicApiEntry = gate ? gate.counted && gate.publicApiEntry : base.publicApiEntry;
           const eligible = gate ? gate.counted : base.eligible;
-          const behaviorSurfaceExcluded = callableBehaviorCandidate && surfaceExclusionReason !== null && !cliDenominatorOverride;
+          const countedByReach = gate?.counted === true && gate.libraryReach;
+          const behaviorSurfaceExcluded = callableBehaviorCandidate && surfaceExclusionReason !== null && !cliDenominatorOverride && !countedByReach;
           const notEntryPointAdjacent = callableBehaviorCandidate && !eligible && !behaviorSurfaceExcluded;
           const rankingExclusion = builtInRankExclusion(file.relPath) ?? importExclusion;
           const pythonRankingExclusion = treeStructure?.pythonRankingExclusions?.find((candidate) => candidate.symbol === sym.name);
@@ -1241,7 +1315,9 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                     ? { behavior_surface: "entrypoint_adjacent" }
                     : publicApiEntry
                       ? { behavior_surface: "public_api_entry" }
-                      : {}),
+                      : countedByReach
+                        ? { behavior_surface: "library_reach" }
+                        : {}),
                 ...(behaviorSurfaceExcluded ? { denominator_reason_code: "infra_behavior_surface" } : {}),
                 ...(notEntryPointAdjacent ? { denominator_reason_code: "not_entry_point_adjacent" } : {}),
                 ...(gateReasons.length > 0 ? { denominator_reason_code: gateReasons[0], not_counted_because: gateReasons } : {}),
@@ -1289,6 +1365,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                     ? surfaceReason
                     : publicApiEntry
                       ? "Callable export from a package public entry module — countable library behavior surface."
+                    : countedByReach
+                      ? LIBRARY_REACH_REASON
                     : behaviorSurfaceExcluded && surfaceExclusionReason
                       ? surfaceExclusionReason
                     : callableBehaviorCandidate
@@ -1384,64 +1462,15 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
               if (!byAlias.has(alias)) byAlias.set(alias, sym.name);
             }
           }
+          if (content.includes("module.exports")) {
+            const whole = wholeModuleExportName(ts.createSourceFile(file.relPath, content, ts.ScriptTarget.Latest, false, tsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS));
+            if (whole) wholeModuleExportByFile.set(file.relPath, whole);
+          }
           const calls = extractCalls(content, tsx, shapeCallerNames.size > 0 ? { names: shapeCallerNames, existing: existingSymbols } : undefined);
           if (calls.length > 0) rawCallsByFile.set(file.relPath, calls);
           if (extraction.not_supported?.length) notSupportedByFile.set(file.relPath, extraction.not_supported);
-          const generatedServices = extractMedusaGeneratedServices(content, tsx);
-          if (generatedServices.length > 0) medusaGeneratedServicesByFile.set(file.relPath, generatedServices);
         } else if (treeStructure && !isNonProductFile(file.relPath)) {
           nonTsStructureByFile.set(file.relPath, { language, structure: treeStructure });
-        }
-      }
-    }
-  }
-
-  const medusaGeneratedByClass = new Map<string, { rel: string; service: MedusaGeneratedService }>();
-  const medusaServiceByRegistration = new Map<string, Array<{ rel: string; service: MedusaGeneratedService; modelKey: string }>>();
-  const lowerCaseFirst = (value: string): string => (value ? `${value[0].toLowerCase()}${value.slice(1)}` : value);
-  for (const [rel, services] of medusaGeneratedServicesByFile) {
-    for (const service of services) {
-      const classId = `sym:${rel}#${service.className}`;
-      if (!codeSymbolIds.has(classId)) continue;
-      medusaGeneratedByClass.set(`${rel}#${service.className}`, { rel, service });
-      for (const modelKey of service.modelKeys) {
-        const registration = `${lowerCaseFirst(modelKey)}Service`;
-        const existing = medusaServiceByRegistration.get(registration);
-        const item = { rel, service, modelKey };
-        if (existing) existing.push(item);
-        else medusaServiceByRegistration.set(registration, [item]);
-      }
-      for (const modelKey of service.modelKeys) {
-        for (const method of MEDUSA_GENERATED_METHOD_BASES) {
-          const methodName = medusaGeneratedMethodName(modelKey, method);
-          const symbolName = `${service.className}.${methodName}`;
-          const symId = `sym:${rel}#${symbolName}`;
-          if (codeSymbolIds.has(symId)) continue;
-          codeSymbolIds.add(symId);
-          nodes.push(
-            makeNode({
-              kind: "CodeSymbol",
-              external_id: symId,
-              title: symbolName,
-              properties: {
-                symbol_kind: "GeneratedMethod",
-                file: rel,
-                member_of: service.className,
-                method_base: method,
-                model_key: modelKey,
-                origin: "framework-derived",
-                synthesized: true,
-                framework: "medusa"
-              },
-              evidence_strength: "framework-derived",
-              review_status: "auto_detected",
-              confidence: 1,
-              provenance: prov(rel),
-              behavior_source: "code_export",
-              denominator_eligible: false,
-              denominator_reason: "Framework-derived Medusa service method — synthesized runtime method, excluded from the behavior denominator."
-            })
-          );
         }
       }
     }
@@ -1588,7 +1617,6 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
     //     - 0.55 `ns.method()`  → an export reachable from the namespace-imported module;
     //     - 0.45 `foo()`        → a barrel terminal traced by the resolver/export index.
     const seenCalls = new Set<string>();
-    const seenFrameworkDerivedCalls = new Set<string>();
     const seenMay = new Set<string>();
     const localHelperIds = new Set(nodes.filter((n) => n.properties.seen_by === "local_helper").map((n) => n.external_id));
     const emitCall = (callerId: string, calleeId: string, fromRel: string, callVia: string, resolution: string): void => {
@@ -1607,36 +1635,6 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           properties: {
             call_via: callVia,
             resolution
-          }
-        })
-      );
-    };
-    const emitFrameworkDerivedCall = (
-      callerId: string,
-      calleeId: string,
-      fromRel: string,
-      resolution: string,
-      modelKey: string,
-      methodBase: string
-    ): void => {
-      if (callerId === calleeId || !codeSymbolIds.has(callerId) || !codeSymbolIds.has(calleeId)) return;
-      const key = `${callerId}|${calleeId}`;
-      if (seenCalls.has(key) || seenFrameworkDerivedCalls.has(key)) return;
-      seenFrameworkDerivedCalls.add(key);
-      edges.push(
-        makeEdge({
-          from_external_id: callerId,
-          to_external_id: calleeId,
-          relationship_type: "CALLS",
-          evidence_strength: "framework-derived",
-          review_status: "auto_detected",
-          provenance: prov(fromRel),
-          properties: {
-            call_via: "framework-derived",
-            origin: "medusa-generated-service",
-            resolution,
-            model_key: modelKey,
-            method_base: methodBase
           }
         })
       );
@@ -1671,6 +1669,10 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
     // The alias is asked first: `export { parseLoose as parse, parse as parseStrict }`
     // exports `parseLoose` under the name `parse`, whatever the local `parse` is.
     const exportedSymbolName = (targetRel: string, name: string): string | null => {
+      if (name === WHOLE_MODULE_EXPORT) {
+        const whole = wholeModuleExportByFile.get(targetRel);
+        return whole && symbolsByFile.get(targetRel)?.has(whole) && !positionBoundByFile.get(targetRel)?.has(whole) ? whole : null;
+      }
       const aliased = exportAliasesByFile.get(targetRel)?.get(name);
       if (aliased) return aliased;
       return symbolsByFile.get(targetRel)?.has(name) && !ownNameNotExportedByFile.get(targetRel)?.has(name) ? name : null;
@@ -1787,53 +1789,11 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           if (typeBinding) {
             const targetMember = resolveInjectedMember(typeBinding, c.callee);
             if (targetMember) emitCall(callerId, targetMember.id, rel, "injected", targetMember.resolution);
-            else {
-              const direct = medusaGeneratedByClass.get(`${typeBinding.targetRel}#${typeBinding.imported}`);
-              if (direct) {
-                if (direct.service.methods.includes(c.callee)) {
-                  const targetId = `sym:${direct.rel}#${direct.service.className}.${c.callee}`;
-                  const match = direct.service.modelKeys.flatMap((modelKey) =>
-                    MEDUSA_GENERATED_METHOD_BASES.map((base) => ({ modelKey, base, methodName: medusaGeneratedMethodName(modelKey, base) }))
-                  ).find(({ methodName }) => methodName === c.callee);
-                  if (match && codeSymbolIds.has(targetId)) {
-                    emitFrameworkDerivedCall(callerId, targetId, rel, "medusa_concrete_generated_class", match.modelKey, match.base);
-                  }
-                } else if (MEDUSA_GENERATED_METHOD_BASES.includes(c.callee as MedusaGeneratedMethodBase)) {
-                  const matches = direct.service.modelKeys
-                    .map((modelKey) => ({
-                      modelKey,
-                      methodName: medusaGeneratedMethodName(modelKey, c.callee as MedusaGeneratedMethodBase)
-                    }))
-                    .filter(({ methodName }) => codeSymbolIds.has(`sym:${direct.rel}#${direct.service.className}.${methodName}`));
-                  if (matches.length === 1) {
-                    emitFrameworkDerivedCall(
-                      callerId,
-                      `sym:${direct.rel}#${direct.service.className}.${matches[0].methodName}`,
-                      rel,
-                      "medusa_concrete_generated_class",
-                      matches[0].modelKey,
-                      c.callee
-                    );
-                  }
-                }
-              }
-            }
             continue;
           }
           const member = `${c.injectedType}.${c.callee}`;
           if (localSyms.has(c.injectedType) && localSyms.has(member)) {
             emitCall(callerId, `sym:${rel}#${member}`, rel, "injected", "same_file_type");
-          } else if (c.injectedType === MEDUSA_INTERNAL_SERVICE_TYPE && MEDUSA_GENERATED_METHOD_BASES.includes(c.callee as MedusaGeneratedMethodBase) && c.qualifier) {
-            const registration = c.qualifier.endsWith("_") ? c.qualifier.slice(0, -1) : c.qualifier;
-            const matches = medusaServiceByRegistration.get(registration) ?? [];
-            if (matches.length === 1) {
-              const match = matches[0];
-              const methodName = medusaGeneratedMethodName(match.modelKey, c.callee as MedusaGeneratedMethodBase);
-              const targetId = `sym:${match.rel}#${match.service.className}.${methodName}`;
-              if (codeSymbolIds.has(targetId)) {
-                emitFrameworkDerivedCall(callerId, targetId, rel, "medusa_unique_registration", match.modelKey, c.callee);
-              }
-            }
           }
         }
       }

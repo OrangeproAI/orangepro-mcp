@@ -358,6 +358,66 @@ describe.skipIf(!HAS_UV)("python dynamic proof spike (R7.1)", () => {
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   }, TEST_TIMEOUT);
 
+  describe("a src/ folder that is itself a package gives each file two module names", () => {
+    // src/core/calc.py is both `src.core.calc` and `core.calc`. The conftest puts src/
+    // on sys.path, as agentex's does, so a test can use either name.
+    const SRC_PACKAGE = {
+      "pyproject.toml": UV_PROJECT,
+      "conftest.py": "import sys\nfrom pathlib import Path\nsys.path.insert(0, str(Path(__file__).parent / 'src'))\n",
+      "src/__init__.py": "",
+      "src/core/__init__.py": "",
+      "src/core/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
+      "src/api.py": "from src.core.calc import add\n\ndef total(values):\n    out = 0\n    for v in values:\n        out = add(out, v)\n    return out\n"
+    };
+    const run = (files: Record<string, string>, mode: "sentinel" | "equivalent" = "sentinel") => {
+      const fixture = tempPythonProject({ ...SRC_PACKAGE, ...files });
+      try { return runSpike(fixture, { test: "tests/test_calc.py::test_add", target: "src/core/calc.py", func: "add", mode }); }
+      finally { rmSync(fixture, { recursive: true, force: true }); }
+    };
+
+    it("proves with the name the test imports, and the import check confirms it", () => {
+      const verdict = run({ "tests/test_calc.py": "from src.core.calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n" });
+      expect(verdict.status).toBe("proven");
+      expect(verdict.target_import).toEqual({ verified: true, module: "src.core.calc" });
+    }, TEST_TIMEOUT);
+
+    it("never proves a change-nothing mutant under the chosen name", () => {
+      const verdict = run({ "tests/test_calc.py": "from src.core.calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n" }, "equivalent");
+      expect(verdict.proven).toBe(false);
+      expect(verdict.status).not.toBe("proven");
+    }, TEST_TIMEOUT);
+
+    it("reached through another module, uses the test's top-level package", () => {
+      const verdict = run({ "tests/test_calc.py": "from src.api import total\n\ndef test_add():\n    assert total([2, 3]) == 5\n" });
+      expect(verdict.status).toBe("proven");
+      expect(verdict.target_import.module).toBe("src.core.calc");
+    }, TEST_TIMEOUT);
+
+    it("refuses when the test imports both names", () => {
+      const verdict = run({ "tests/test_calc.py": "from src.core.calc import add\nfrom core.calc import add as add2\n\ndef test_add():\n    assert add(2, 3) == add2(2, 3) == 5\n" });
+      expect(verdict.status).toBe("unrunnable");
+      expect(verdict.reason).toContain("ambiguous or unsupported Python module path");
+    }, TEST_TIMEOUT);
+
+    it("refuses when the test imports neither name", () => {
+      const verdict = run({ "tests/test_calc.py": "import importlib\n\ndef test_add():\n    assert importlib.import_module('src.core.calc').add(2, 3) == 5\n" });
+      expect(verdict.status).toBe("unrunnable");
+      expect(verdict.reason).toContain("ambiguous or unsupported Python module path");
+    }, TEST_TIMEOUT);
+
+    it("refuses when the chosen name loads a different copy of the code", () => {
+      // A top-level core/ package shadows src/core/: `core.calc` is chosen, but it
+      // loads ./core/calc.py, not the file being changed. The import check refuses.
+      const verdict = run({
+        "core/__init__.py": "",
+        "core/calc.py": "def add(a: int, b: int) -> int:\n    return a + b\n",
+        "tests/test_calc.py": "from core.calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n"
+      });
+      expect(verdict.status).toBe("unrunnable");
+      expect(verdict.reason).toContain("target import did not resolve to the copied source");
+    }, TEST_TIMEOUT);
+  });
+
   it("parses a custom runner into argv without a shell and redacts separate diagnostic tails", () => {
     const fixture = tempPythonProject({
       "pyproject.toml": UV_PROJECT,

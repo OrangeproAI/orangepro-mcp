@@ -17,6 +17,10 @@ export type SeenBy =
   | "exported_object_method"
   | "object_literal_export"
   | "unnamed_default_export"
+  /** A function attached to an exported function or class declaration: `f.name = function () {}`. */
+  | "function_property"
+  /** A getter on the exported object, from `defineProperty(X, "name", { get })`, directly or through a helper whose body is just that. */
+  | "exported_object_getter"
   /** A module-level function no export reaches: in the graph to follow a change, never counted. */
   | "local_helper";
 
@@ -155,6 +159,57 @@ function isExportsIdentifier(n: ts.Node): boolean {
 
 function isFunctionValue(n: ts.Node): n is ts.FunctionExpression | ts.ArrowFunction {
   return ts.isFunctionExpression(n) || ts.isArrowFunction(n);
+}
+
+/** `Object.defineProperty(…)` or `Reflect.defineProperty(…)`. */
+function isDefinePropertyCall(n: ts.Node): n is ts.CallExpression {
+  return (
+    ts.isCallExpression(n) &&
+    ts.isPropertyAccessExpression(n.expression) &&
+    ts.isIdentifier(n.expression.expression) &&
+    (n.expression.expression.text === "Object" || n.expression.expression.text === "Reflect") &&
+    n.expression.name.text === "defineProperty"
+  );
+}
+
+/** The `get` member of a property descriptor literal: its value expression, or the `get() {}` method itself. */
+function descriptorGetter(d: ts.Expression | undefined): ts.Expression | ts.MethodDeclaration | null {
+  if (!d) return null;
+  const lit = stripWrappers(d);
+  if (!ts.isObjectLiteralExpression(lit)) return null;
+  let found: ts.Expression | ts.MethodDeclaration | null = null;
+  for (const p of lit.properties) {
+    const name = !ts.isSpreadAssignment(p) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) ? p.name.text : null;
+    if (name !== "get") continue;
+    if (found) return null;
+    if (ts.isMethodDeclaration(p)) found = p;
+    else if (ts.isPropertyAssignment(p)) found = stripWrappers(p.initializer);
+    else if (ts.isShorthandPropertyAssignment(p)) found = p.name;
+    else return null;
+  }
+  return found;
+}
+
+/**
+ * A getter helper is judged by its body, never its name: a function whose only statement is
+ * `Object.defineProperty(a, b, { get: c, … })` (or `Reflect.…`, or `return` of it) with `a`, `b`
+ * and `c` its own plain parameters. Returns which argument positions carry the owner, the key
+ * and the getter, or null.
+ */
+export function getterHelperPositions(fn: ts.FunctionDeclaration): { owner: number; key: number; getter: number } | null {
+  if (!fn.body || fn.body.statements.length !== 1) return null;
+  const only = fn.body.statements[0];
+  const call = ts.isExpressionStatement(only) ? only.expression : ts.isReturnStatement(only) ? only.expression : undefined;
+  if (!call || !isDefinePropertyCall(call)) return null;
+  const params = fn.parameters.map((p) => (ts.isIdentifier(p.name) && !p.dotDotDotToken && !p.initializer ? p.name.text : null));
+  const at = (e: ts.Node | null | undefined): number => (e && ts.isIdentifier(e) ? params.indexOf(e.text) : -1);
+  const [o, k, d] = call.arguments;
+  const g = descriptorGetter(d);
+  const owner = at(o);
+  const key = at(k);
+  const getter = g && !ts.isMethodDeclaration(g) ? at(g) : -1;
+  if (owner < 0 || key < 0 || getter < 0 || new Set([owner, key, getter]).size !== 3) return null;
+  return { owner, key, getter };
 }
 
 function isPlainAssignment(n: ts.Node): n is ts.BinaryExpression {
@@ -549,6 +604,27 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
   // owner_kind: a function attached to an EXPORTED owner that the member rules
   // cannot judge — a function, a class, a wrapped const, or a variable bound to
   // a call result. `judged` owners are object variables the member rule handles.
+  // Every write to `owner.name` anywhere in the file (any assignment operator, `++`/`--`, delete),
+  // counted here because the fact pass collects member writes only for files with a CommonJS export.
+  let memberWrites: Map<string, number> | null = null;
+  const memberWriteCount = (owner: string, prop: string): number => {
+    if (!memberWrites) {
+      const counts = new Map<string, number>();
+      const add = (e: ts.Expression): void => {
+        const t = stripParens(e);
+        if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(t.expression)) counts.set(`${t.expression.text}.${t.name.text}`, (counts.get(`${t.expression.text}.${t.name.text}`) ?? 0) + 1);
+      };
+      const visit = (n: ts.Node): void => {
+        if (ts.isBinaryExpression(n) && ASSIGNMENT_OPERATORS.has(n.operatorToken.kind)) add(n.left);
+        else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) add(n.operand);
+        else if (ts.isDeleteExpression(n)) add(n.expression);
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+      memberWrites = counts;
+    }
+    return memberWrites.get(`${owner}.${prop}`) ?? 0;
+  };
   const reportOwnerKinds = (judged: (owner: string) => boolean, exportedByAssignment: (owner: string) => boolean): void => {
     for (const stmt of sf.statements) {
       if (!ts.isExpressionStatement(stmt)) continue;
@@ -563,7 +639,41 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
         (t) => ts.isPropertyAccessExpression(t) && ts.isIdentifier(t.expression) && t.expression.text === owner && ts.isIdentifier(t.name)
       );
       if (!sameOwner) continue;
-      if (existing.has(owner) || byName.has(owner) || exportedByAssignment(owner)) report("owner_kind", stmt, owner, first.name.text);
+      if (!(existing.has(owner) || byName.has(owner) || exportedByAssignment(owner))) continue;
+      // The owner is the file's own top-level function or class declaration, so the property is
+      // part of what the exported function hands out (`module.exports = f; f.helper = function…`).
+      const declared = facts.topFunctions.get(owner) ?? facts.topClasses.get(owner);
+      const names = targets.map((t) => (t as ts.PropertyAccessExpression).name.text);
+      const own = ts.isFunctionExpression(value) && value.name ? value.name.text : null;
+      const primary = own && names.includes(own) ? own : names[names.length - 1];
+      const name = `${owner}.${primary}`;
+      const single =
+        declared !== undefined &&
+        !facts.openWrites.has(owner) &&
+        new Set(names).size === names.length &&
+        names.every((n) => memberWriteCount(owner, n) === 1 && !(facts.classMemberNames.get(owner)?.has(n) ?? false) && IDENTIFIER_RE.test(n));
+      if (!declared) {
+        report("owner_kind", stmt, owner, first.name.text);
+        continue;
+      }
+      if (!single || existing.has(name) || byName.has(name)) {
+        report("duplicate_member", stmt, owner, primary);
+        continue;
+      }
+      const shape: ExportShape = {
+        seenBy: "function_property",
+        form: "member",
+        name,
+        kind: "method",
+        memberOf: owner,
+        aliases: names.filter((n) => n !== primary).map((n) => `${owner}.${n}`),
+        node: value,
+        anchor: stmt,
+        ownerBinding: facts.topClasses.has(owner) ? "class" : "function",
+        targets: names.map((n) => `${owner}.${n}`)
+      };
+      byName.set(name, shape);
+      shapes.push(shape);
     }
   };
   const finish = (): ExportShapeResult => {
@@ -818,6 +928,54 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
     }
     const expr = stripParens(stmt.expression);
 
+    // A getter on the exported object: `defineProperty(X, "name", { get: fn })`, directly or through
+    // a module-level helper whose whole body is that call (judged by the body, not the name).
+    if (exported && ts.isCallExpression(expr)) {
+      const exportedName = exported.name;
+      let key: ts.Expression | undefined;
+      let getter: ts.Node | null | undefined;
+      let ownerArg: ts.Expression | undefined;
+      const helper = ts.isIdentifier(expr.expression) ? facts.topFunctions.get(expr.expression.text) : undefined;
+      const positions = helper ? getterHelperPositions(helper) : null;
+      if (positions) {
+        ownerArg = expr.arguments[positions.owner];
+        key = expr.arguments[positions.key];
+        getter = expr.arguments[positions.getter] ? stripWrappers(expr.arguments[positions.getter]) : undefined;
+      } else if (isDefinePropertyCall(expr)) {
+        ownerArg = expr.arguments[0];
+        key = expr.arguments[1];
+        getter = descriptorGetter(expr.arguments[2]);
+      }
+      if (ownerArg && ts.isIdentifier(stripWrappers(ownerArg)) && (stripWrappers(ownerArg) as ts.Identifier).text === exportedName) {
+        const keyText = key && (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) ? key.text : null;
+        const fn: FunctionLikeNode | null = getter && (isFunctionValue(getter) || ts.isMethodDeclaration(getter)) ? getter : null;
+        if (keyText !== null && fn && IDENTIFIER_RE.test(keyText)) {
+          const name = `${exportedName}.${keyText}`;
+          // The direct form already counts as one write of the key; a helper call adds none.
+          const priorWrites = exportWrites(keyText) - (positions ? 0 : 1);
+          if (priorWrites > 0 || byName.has(name) || literalKeysOfExported.has(keyText) || exportOpen()) {
+            report("duplicate_member", stmt, exportedName, keyText);
+            continue;
+          }
+          const shape: ExportShape = {
+            seenBy: "exported_object_getter",
+            form: "member",
+            name,
+            kind: "method",
+            memberOf: exportedName,
+            aliases: [],
+            node: fn,
+            anchor: stmt,
+            ownerBinding: exported.binding,
+            targets: [name]
+          };
+          byName.set(name, shape);
+          shapes.push(shape);
+          continue;
+        }
+      }
+    }
+
     // helper_defined: a top-level call passing the exported object and a function to a local helper.
     if (exported && ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && (facts.topFunctions.has(expr.expression.text) || facts.topConstFns.has(expr.expression.text))) {
       const args = expr.arguments.map((a) => stripWrappers(a));
@@ -880,10 +1038,29 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
     }
   }
 
-  // unnamed_export: `module.exports = function () {…}` with no name.
+  // An unnamed whole-module export, `module.exports = function () {…}` (or an arrow), is the
+  // module's `default`, like an unnamed `export default function`, when it is the file's only
+  // write to `module.exports` and a top-level statement. Otherwise it is disclosed as unnamed_export.
   for (const write of facts.moduleExportsWrites) {
     const { value } = assignmentChain(write);
-    if ((ts.isFunctionExpression(value) && !value.name) || ts.isArrowFunction(value)) report("unnamed_export", write);
+    if (!((ts.isFunctionExpression(value) && !value.name) || ts.isArrowFunction(value))) continue;
+    // The top-level statement whose assignment chain holds this write (`exports = module.exports = …` included).
+    const statement = sf.statements.find((st) => {
+      if (!ts.isExpressionStatement(st)) return false;
+      for (let cur: ts.Expression = stripParens(st.expression); ; ) {
+        if (cur === write) return true;
+        if (!ts.isBinaryExpression(cur) || cur.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+        cur = stripParens(cur.right);
+      }
+    });
+    const onlyWrite = facts.moduleExportsWrites.length === 1 && facts.moduleExportsOtherWrites === 0;
+    if (onlyWrite && statement && !byName.has("default") && !existing.has("default")) {
+      const shape: ExportShape = { seenBy: "unnamed_default_export", form: "unnamed_default", name: "default", kind: "function", aliases: [], node: value, anchor: statement };
+      byName.set("default", shape);
+      shapes.push(shape);
+      continue;
+    }
+    report("unnamed_export", write);
   }
 
   // ---- way 2: prototype method ---------------------------------------------
