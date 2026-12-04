@@ -38,6 +38,36 @@ const item = (over: Partial<WorkItem> = {}): WorkItem => ({
 
 const meta = { repository: "temporalio/temporal", commit: "baa033892586df799bb48ceb03d947ac87c35a13", toolVersion: "0.2.58", generatedAt: "2026-10-09T03:00:00.000Z" };
 
+/** Quote-aware CSV decoder for tests: a CRLF inside quotes belongs to the cell, only an unquoted CRLF ends a record. */
+function parseCsv(text: string): string[][] {
+  const records: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"' && text[i + 1] === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') quoted = false;
+      else cell += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ",") {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r" && text[i + 1] === "\n") {
+      row.push(cell);
+      records.push(row);
+      row = [];
+      cell = "";
+      i++;
+    } else cell += ch;
+  }
+  if (quoted || cell !== "" || row.length) throw new Error("CSV text has an unclosed quote or is not terminated by CRLF");
+  return records;
+}
+
 describe("tests.csv", () => {
   it("guards spreadsheet formulas and quotes what needs quoting", () => {
     expect(csvCell("=HYPERLINK(\"x\")")).toBe("\"'=HYPERLINK(\"\"x\"\")\"");
@@ -48,6 +78,68 @@ describe("tests.csv", () => {
     expect(csvCell("line1\nline2")).toBe("\"line1\nline2\"");
     expect(csvCell(undefined)).toBe("");
     expect(csvCell(12.5)).toBe("12.5");
+  });
+
+  it("decodes records by quotes, not by line breaks (test helper)", () => {
+    expect(parseCsv('a,"b\r\nc","d""e"\r\nf,g,h\r\n')).toEqual([["a", "b\r\nc", 'd"e'], ["f", "g", "h"]]);
+    expect(() => parseCsv('a,"b\r\n')).toThrow();
+    expect(() => parseCsv("a,b")).toThrow();
+  });
+
+  it("guards a leading tab or carriage return and doubles embedded quotes", () => {
+    const cases: Array<[string, string]> = [
+      ["\tcmd", "'\tcmd"],
+      ["\rcmd", '"\'\rcmd"'],
+      ["\r\nrow", '"\'\r\nrow"'],
+      ['\t"x"', '"\'\t""x"""'],
+      ["mid\ttab", "mid\ttab"]
+    ];
+    for (const [input, expected] of cases) expect(csvCell(input)).toBe(expected);
+  });
+
+  it("round-trips a ready slot whose code has commas, quotes, CRLF and non-ASCII text", () => {
+    const code = 'const s = "héllo, wörld";\r\nconsole.log(s);\r\n// 日本語 ✓';
+    const title = 'Handles "naïve" input,\r\nacross lines';
+    const testData = 'name="Zoë",\r\ncity="München"';
+    const ready = item({
+      slots: [
+        {
+          state: "ready",
+          id: "local-gen-1-t9",
+          title,
+          type: "Edge case",
+          plan: { preconditions: ["Given a user"], steps: ["When it runs"], testData, expected: ["Then it works"] },
+          addTo: "service/history/task_test.go",
+          code
+        }
+      ]
+    });
+    const text = testsCsv([ready], meta);
+
+    // The complete serialized cells: quotes doubled, CRLF kept inside the quotes.
+    expect(text).toContain('"const s = ""héllo, wörld"";\r\nconsole.log(s);\r\n// 日本語 ✓"');
+    expect(text).toContain('"Handles ""naïve"" input,\r\nacross lines"');
+
+    // One BOM, a single CRLF terminator, and exactly a header plus one record once decoded by quotes.
+    expect(text.split("﻿")).toHaveLength(2);
+    expect(text.startsWith("﻿")).toBe(true);
+    expect(text.endsWith("\r\n")).toBe(true);
+    expect(text.endsWith("\r\n\r\n")).toBe(false);
+    const records = parseCsv(text.slice(1));
+    expect(records).toHaveLength(2);
+    expect(records[0]).toEqual([...TESTS_CSV_COLUMNS]);
+    for (const record of records) expect(record).toHaveLength(TESTS_CSV_COLUMNS.length);
+
+    const row = Object.fromEntries(TESTS_CSV_COLUMNS.map((c, i) => [c, records[1][i]]));
+    expect(row).toMatchObject({
+      ID: "local-gen-1-t9",
+      Title: title,
+      "Test data": testData,
+      "Steps with data": `1. When it runs\n\nTest data: ${testData}`,
+      Status: "Ready",
+      Code: code
+    });
+    expect(records[1]).toEqual(testsCsvRows([ready], meta)[0]);
   });
 
   it("writes one row per slot with the import fields first", () => {
