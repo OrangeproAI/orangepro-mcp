@@ -419,6 +419,24 @@ describe("risk report trust safeguards", () => {
     expect(gap.reasons.join(" ")).toContain("structurally disconnected, score dampened");
   });
 
+  it("never says 'no callers' about a function that linked tests call", () => {
+    const g = graph("/definitely/not/a/git/repo");
+    const id = "sym:src/pages/base.ts#BasePage.getCurrentUrl";
+    g.nodes = [
+      symbol(id, "BasePage.getCurrentUrl", "src/pages/base.ts"),
+      { ...symbol("test:e2e/a.spec.ts", "e2e/a.spec.ts", "e2e/a.spec.ts"), kind: "TestCase" },
+      { ...symbol("test:e2e/b.spec.ts", "e2e/b.spec.ts", "e2e/b.spec.ts"), kind: "TestCase" }
+    ] as typeof g.nodes;
+    const before = rankRiskGaps({ ...g, edges: [] }, { limit: 5, includeAssociated: true }).find((r) => r.id === id);
+    g.edges = ["test:e2e/a.spec.ts", "test:e2e/b.spec.ts"].map((t) => ({
+      id: `edge:${t}`, from_external_id: id, to_external_id: t, relationship_type: "TESTED_BY", evidence_strength: "hard", review_status: "auto_detected", provenance: {}
+    })) as unknown as typeof g.edges;
+    const after = rankRiskGaps(g, { limit: 5, includeAssociated: true }).find((r) => r.id === id);
+    expect(before?.reasons.join(" ")).toContain("no callers and no callees — structurally disconnected, score dampened");
+    expect(after?.reasons.join(" ")).toContain("no production callers or callees (called from 2 test files) — score dampened");
+    expect(after?.reasons.join(" ")).not.toContain("no callers and no callees");
+  });
+
   it("does not dampen framework-invoked entries (registered CLI command, Endpoint handler) as disconnected", () => {
     const g = graph("/definitely/not/a/git/repo");
     const cli = { ...symbol("sym:src/commands/report/send.ts#ReportSend.run", "ReportSend.run", "src/commands/report/send.ts"), properties: { file: "src/commands/report/send.ts", cli_entrypoint: true } };

@@ -17,6 +17,8 @@ export type SeenBy =
   | "exported_object_method"
   | "object_literal_export"
   | "unnamed_default_export"
+  /** A function attached to an exported function or class declaration: `f.name = function () {}`. */
+  | "function_property"
   /** A getter on the exported object, from `defineProperty(X, "name", { get })`, directly or through a helper whose body is just that. */
   | "exported_object_getter"
   /** A module-level function no export reaches: in the graph to follow a change, never counted. */
@@ -602,6 +604,27 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
   // owner_kind: a function attached to an EXPORTED owner that the member rules
   // cannot judge — a function, a class, a wrapped const, or a variable bound to
   // a call result. `judged` owners are object variables the member rule handles.
+  // Every write to `owner.name` anywhere in the file (any assignment operator, `++`/`--`, delete),
+  // counted here because the fact pass collects member writes only for files with a CommonJS export.
+  let memberWrites: Map<string, number> | null = null;
+  const memberWriteCount = (owner: string, prop: string): number => {
+    if (!memberWrites) {
+      const counts = new Map<string, number>();
+      const add = (e: ts.Expression): void => {
+        const t = stripParens(e);
+        if (ts.isPropertyAccessExpression(t) && ts.isIdentifier(t.expression)) counts.set(`${t.expression.text}.${t.name.text}`, (counts.get(`${t.expression.text}.${t.name.text}`) ?? 0) + 1);
+      };
+      const visit = (n: ts.Node): void => {
+        if (ts.isBinaryExpression(n) && ASSIGNMENT_OPERATORS.has(n.operatorToken.kind)) add(n.left);
+        else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) add(n.operand);
+        else if (ts.isDeleteExpression(n)) add(n.expression);
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+      memberWrites = counts;
+    }
+    return memberWrites.get(`${owner}.${prop}`) ?? 0;
+  };
   const reportOwnerKinds = (judged: (owner: string) => boolean, exportedByAssignment: (owner: string) => boolean): void => {
     for (const stmt of sf.statements) {
       if (!ts.isExpressionStatement(stmt)) continue;
@@ -616,7 +639,41 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
         (t) => ts.isPropertyAccessExpression(t) && ts.isIdentifier(t.expression) && t.expression.text === owner && ts.isIdentifier(t.name)
       );
       if (!sameOwner) continue;
-      if (existing.has(owner) || byName.has(owner) || exportedByAssignment(owner)) report("owner_kind", stmt, owner, first.name.text);
+      if (!(existing.has(owner) || byName.has(owner) || exportedByAssignment(owner))) continue;
+      // The owner is the file's own top-level function or class declaration, so the property is
+      // part of what the exported function hands out (`module.exports = f; f.helper = function…`).
+      const declared = facts.topFunctions.get(owner) ?? facts.topClasses.get(owner);
+      const names = targets.map((t) => (t as ts.PropertyAccessExpression).name.text);
+      const own = ts.isFunctionExpression(value) && value.name ? value.name.text : null;
+      const primary = own && names.includes(own) ? own : names[names.length - 1];
+      const name = `${owner}.${primary}`;
+      const single =
+        declared !== undefined &&
+        !facts.openWrites.has(owner) &&
+        new Set(names).size === names.length &&
+        names.every((n) => memberWriteCount(owner, n) === 1 && !(facts.classMemberNames.get(owner)?.has(n) ?? false) && IDENTIFIER_RE.test(n));
+      if (!declared) {
+        report("owner_kind", stmt, owner, first.name.text);
+        continue;
+      }
+      if (!single || existing.has(name) || byName.has(name)) {
+        report("duplicate_member", stmt, owner, primary);
+        continue;
+      }
+      const shape: ExportShape = {
+        seenBy: "function_property",
+        form: "member",
+        name,
+        kind: "method",
+        memberOf: owner,
+        aliases: names.filter((n) => n !== primary).map((n) => `${owner}.${n}`),
+        node: value,
+        anchor: stmt,
+        ownerBinding: facts.topClasses.has(owner) ? "class" : "function",
+        targets: names.map((n) => `${owner}.${n}`)
+      };
+      byName.set(name, shape);
+      shapes.push(shape);
     }
   };
   const finish = (): ExportShapeResult => {
@@ -981,10 +1038,29 @@ export function findExportShapes(sf: ts.SourceFile, existing: ReadonlyMap<string
     }
   }
 
-  // unnamed_export: `module.exports = function () {…}` with no name.
+  // An unnamed whole-module export, `module.exports = function () {…}` (or an arrow), is the
+  // module's `default`, like an unnamed `export default function`, when it is the file's only
+  // write to `module.exports` and a top-level statement. Otherwise it is disclosed as unnamed_export.
   for (const write of facts.moduleExportsWrites) {
     const { value } = assignmentChain(write);
-    if ((ts.isFunctionExpression(value) && !value.name) || ts.isArrowFunction(value)) report("unnamed_export", write);
+    if (!((ts.isFunctionExpression(value) && !value.name) || ts.isArrowFunction(value))) continue;
+    // The top-level statement whose assignment chain holds this write (`exports = module.exports = …` included).
+    const statement = sf.statements.find((st) => {
+      if (!ts.isExpressionStatement(st)) return false;
+      for (let cur: ts.Expression = stripParens(st.expression); ; ) {
+        if (cur === write) return true;
+        if (!ts.isBinaryExpression(cur) || cur.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+        cur = stripParens(cur.right);
+      }
+    });
+    const onlyWrite = facts.moduleExportsWrites.length === 1 && facts.moduleExportsOtherWrites === 0;
+    if (onlyWrite && statement && !byName.has("default") && !existing.has("default")) {
+      const shape: ExportShape = { seenBy: "unnamed_default_export", form: "unnamed_default", name: "default", kind: "function", aliases: [], node: value, anchor: statement };
+      byName.set("default", shape);
+      shapes.push(shape);
+      continue;
+    }
+    report("unnamed_export", write);
   }
 
   // ---- way 2: prototype method ---------------------------------------------

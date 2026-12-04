@@ -738,6 +738,24 @@ function staticTestLinkedIds(graph: LocalGraph, candidateIds: Set<string>): Set<
   return ids;
 }
 
+/** How many test files (TestCase nodes) a hard TESTED_BY/COVERS link joins to each symbol. Wording only, never a score input. */
+function linkedTestFileCounts(graph: LocalGraph, candidateIds: Set<string>): Map<string, number> {
+  const kinds = new Map(graph.nodes.map((n) => [n.external_id, n.kind]));
+  const files = new Map<string, Set<string>>();
+  const add = (symbol: string, test: string): void => {
+    let set = files.get(symbol);
+    if (!set) files.set(symbol, (set = new Set()));
+    set.add(test);
+  };
+  for (const e of graph.edges) {
+    if (e.evidence_strength !== "hard") continue;
+    if (e.relationship_type !== "TESTED_BY" && e.relationship_type !== "COVERS") continue;
+    if (kinds.get(e.from_external_id) === "TestCase" && candidateIds.has(e.to_external_id)) add(e.to_external_id, e.from_external_id);
+    if (kinds.get(e.to_external_id) === "TestCase" && candidateIds.has(e.from_external_id)) add(e.from_external_id, e.to_external_id);
+  }
+  return new Map([...files].map(([symbol, set]) => [symbol, set.size]));
+}
+
 function candidateSignalIds(graph: LocalGraph, candidateIds: Set<string>): Set<string> {
   const ids = new Set<string>();
   for (const e of graph.candidate_edges ?? []) {
@@ -953,6 +971,7 @@ function rankRiskGapsUncached(graph: LocalGraph, opts: RiskGapOptions = {}): Ris
   const reachesSink = new Map([...sinkReached].map(([k, v]) => [k, v !== undefined]));
   const depthCtx = buildFlowDepthContext(graph);
   const staticLinked = staticTestLinkedIds(graph, symbolIds);
+  const testFileCounts = linkedTestFileCounts(graph, symbolIds);
   const candidateLinked = candidateSignalIds(graph, symbolIds);
   // Runtime first, matching the evidence order every report uses (Proven > Runs under tests
   // > Linked): both detect a break equally (D 5), the label is the stronger fact.
@@ -1077,7 +1096,15 @@ function rankRiskGapsUncached(graph: LocalGraph, opts: RiskGapOptions = {}): Ris
       ];
       if (isEntry) reasons.push("near an API/route/handler entry point");
       if (is_new_code) reasons.push("new code (< 30 days)");
-      if (disconnected) reasons.push("no callers and no callees — structurally disconnected, score dampened");
+      if (disconnected) {
+        // Tests are not counted as callers (they add no impact), so never claim "no callers" when tests call it.
+        const testFiles = testFileCounts.get(s.external_id) ?? 0;
+        reasons.push(
+          testFiles > 0
+            ? `no production callers or callees (called from ${testFiles} test file${testFiles === 1 ? "" : "s"}) — score dampened`
+            : "no callers and no callees — structurally disconnected, score dampened"
+        );
+      }
       if (detectionTier === "candidate") reasons.push("lexical candidate test match only — unconfirmed");
       if (detectionTier === "runtime") reasons.push("a coverage run executes it — a break is detectable, but no test is proven to catch it");
       // Reason chips for the two consequence signals — a reader can disagree with the
