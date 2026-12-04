@@ -261,9 +261,52 @@ function targetModuleNames(repoRoot, projectRoot, targetAbs, allowNamespaceSubpa
   return new Set(matches);
 }
 
-function targetModule(repoRoot, projectRoot, targetAbs) {
+/** Absolute module names a test file imports: `import a.b`, `from a.b import c` (a.b and a.b.c). */
+function importedModules(source) {
+  const text = source.replace(/\\\r?\n/g, " ").replace(/\(([^)]*)\)/g, (_, inner) => inner.replace(/\s+/g, " "));
+  const modules = new Set();
+  for (const line of text.split(/\r?\n/)) {
+    const from = /^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+(.+)$/.exec(line);
+    if (from) {
+      modules.add(from[1]);
+      for (const item of from[2].split(",")) {
+        const name = item.trim().split(/\s+/)[0];
+        if (/^[A-Za-z_]\w*$/.test(name)) modules.add(`${from[1]}.${name}`);
+      }
+      continue;
+    }
+    const imp = /^\s*import\s+(.+)$/.exec(line);
+    if (imp) for (const item of imp[1].split(",")) {
+      const name = item.trim().split(/\s+/)[0];
+      if (/^[A-Za-z_][\w.]*$/.test(name)) modules.add(name);
+    }
+  }
+  return modules;
+}
+
+/**
+ * A file can have two valid module names when a `src/` folder is itself a package
+ * (`src.domain.x` and `domain.x`). Choose the name the test uses: a name it imports
+ * outright, else the one whose top-level package it imports. Still ambiguous: null.
+ * checkTargetImport then still requires the chosen name to load the copied file.
+ */
+function chooseModuleName(candidates, testSource) {
+  const imported = importedModules(testSource);
+  const exact = candidates.filter((name) => imported.has(name));
+  if (exact.length > 0) return exact.length === 1 ? exact[0] : null;
+  const roots = new Set([...imported].map((name) => name.split(".")[0]));
+  const byRoot = candidates.filter((name) => roots.has(name.split(".")[0]));
+  return byRoot.length === 1 ? byRoot[0] : null;
+}
+
+function targetModule(repoRoot, projectRoot, targetAbs, testAbs) {
   const strict = targetModuleNames(repoRoot, projectRoot, targetAbs, false);
-  if (strict.size > 0) return strict.size === 1 ? [...strict][0] : null;
+  if (strict.size > 1) {
+    let source;
+    try { source = readFileSync(testAbs, "utf8"); } catch { return null; }
+    return chooseModuleName([...strict], source);
+  }
+  if (strict.size === 1) return [...strict][0];
   // Only when no strict name exists. checkTargetImport still requires the import to
   // resolve to the copied file, so a wrong name fails closed instead of proving.
   const tolerant = targetModuleNames(repoRoot, projectRoot, targetAbs, true);
@@ -553,7 +596,7 @@ function main() {
     }
 
     const copiedTarget = path.join(repoRoot, target.rel);
-    const moduleName = targetModule(repoRoot, copiedProjectRoot, copiedTarget);
+    const moduleName = targetModule(repoRoot, copiedProjectRoot, copiedTarget, path.join(copiedProjectRoot, relativeTest.split("::")[0]));
     if (!moduleName) {
       emit({ status: "unrunnable", proven: false, category: "environment_unavailable", reason: "target_not_loaded_from_sandbox: ambiguous or unsupported Python module path", runner: "pytest", project_root: projectRootRel, diagnostics: { command: "module resolution", cwd: projectRoot, exit_code: null, duration_ms: 0, failure_class: "target_not_loaded_from_sandbox", stdout_tail: [], stderr_tail: [] }, mutant: { assertionFailure: false } }, args.json);
       return;

@@ -320,15 +320,15 @@ describe("not-supported shapes are disclosed in the analysis", () => {
     const g = analyzeRepo(
       repo({
         "lib/a.js": "var a = module.exports = {};\nfunction define(o, n, f) { log(n); Object.defineProperty(o, n, { get: f }); }\ndefine(a, 'size', function () { return 1; });\n",
-        "lib/b.js": "module.exports = function () { return 1; };\n"
+        "lib/b.js": "module.exports = function () { return 1; };\nif (process.env.X) module.exports = function () { return 2; };\n"
       })
     );
     expect(g.analysis?.not_supported).toEqual({
-      total: 2,
-      by_code: { helper_defined: 1, unnamed_export: 1 },
+      total: 3,
+      by_code: { helper_defined: 1, unnamed_export: 2 },
       files: {
         "lib/a.js": [{ code: "helper_defined", owner: "a", name: "size", start_line: 3, end_line: 3 }],
-        "lib/b.js": [{ code: "unnamed_export", start_line: 1, end_line: 1 }]
+        "lib/b.js": [{ code: "unnamed_export", start_line: 1, end_line: 1 }, { code: "unnamed_export", start_line: 2, end_line: 2 }]
       }
     });
     expect(analyzeRepo(repo({ "src/a.ts": "export function a() { return 1; }\n" })).analysis?.not_supported).toBeUndefined();
@@ -337,7 +337,7 @@ describe("not-supported shapes are disclosed in the analysis", () => {
 
 describe("a warm parse cache gives the same answer as a cold one", () => {
   it("symbols, counting, reasons, links and the not-supported list are identical", () => {
-    const root = repo({ "index.js": ENTRY, "lib/kit.js": KIT, "lib/extras.js": "module.exports = function () { return 1; };\n" }, { name: "x", main: "index.js" });
+    const root = repo({ "index.js": ENTRY, "lib/kit.js": KIT, "lib/extras.js": "module.exports = function () { return 1; };\nif (process.env.X) module.exports = function () { return 2; };\n" }, { name: "x", main: "index.js" });
     const cold = new ParseCache();
     const first = analyzeRepo(root, { readContent: true, parseCache: cold });
     const warm = new ParseCache(JSON.parse(JSON.stringify(cold.toData()))); // persist → reload
@@ -351,6 +351,6 @@ describe("a warm parse cache gives the same answer as a cold one", () => {
       not_supported: g.analysis?.not_supported
     });
     expect(view(second)).toEqual(view(first));
-    expect(first.analysis?.not_supported?.by_code).toEqual({ unnamed_export: 1 });
+    expect(first.analysis?.not_supported?.by_code).toEqual({ unnamed_export: 2 });
   });
 });
