@@ -1,0 +1,47 @@
+name: Bug report
+description: Report a reproducible problem in the local CLI, MCP tools, or reports.
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Share only sanitized examples: no API keys, .env files, private repository contents, or unredacted customer data.
+        For linking or proof problems, a tiny source-and-test fixture is more useful than a screenshot alone.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the package name/version or Git commit, OS, Node/npm versions, and relevant language/test-runner versions. If using MCP, name the client too.
+      placeholder: |
+        Package or commit:
+        OS:
+        Node / npm:
+        Language / runner / MCP client:
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Give exact commands or MCP tool calls and a small synthetic fixture or public reproduction link. Include relevant configuration and whether a model provider is involved, without sharing credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should happen? For evidence or proof issues, name the expected evidence tier and why.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and sanitized output
+      description: Include the error, evidence tier, relevant log excerpt, or screenshot. State whether the baseline test passes and which checks failed or skipped.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Is this a regression? Include the last working version, frequency, and any workaround if known.

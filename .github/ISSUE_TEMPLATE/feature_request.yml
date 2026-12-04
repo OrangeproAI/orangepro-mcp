@@ -1,0 +1,35 @@
+name: Feature request
+description: Propose a focused improvement to an existing workflow.
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Start with the user problem and a small example; larger language, runner, or architecture changes should be discussed before implementation.
+        Do not include secrets or proprietary source code.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and example
+      description: Who needs this, what are they trying to do, and where does the current workflow fall short? Include a small sanitized example.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Proposed scope
+      description: Describe the smallest useful change. Name the relevant CLI command, MCP tool, report, language, or test runner; note what is outside the request.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: What would show it works?
+      description: Give observable acceptance criteria and any important compatibility, evidence, or privacy constraints.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and willingness to contribute
+      description: What have you tried? Let us know if you want to help implement or test the change. This is optional.
