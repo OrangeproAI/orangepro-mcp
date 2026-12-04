@@ -251,7 +251,12 @@ export function selectedFiles(run: FaultRun, sourceRoot: string, addTo?: string 
 const RULES = (run: FaultRun, hosts: string[]): string[] => {
   const runner = run.profile.runner.name;
   const call = runner === "mocha" ? "it(…)" : "it(…) or test(…)";
-  const control = runner === "mocha" ? ".only, .skip or .retries" : `.only, .skip, .todo, .each, .for, .concurrent, .fails, .skipIf, .runIf, .retry or .repeats, and never ${runner === "vitest" ? "vi" : "jest"} (no mocks, spies or fake timers)`;
+  const control =
+    runner === "mocha"
+      ? ".only, .skip or .retries"
+      : runner === "node:test"
+        ? ".only, .skip or .todo, and never mock, an options argument, or a parameter on the test's function (no test context, subtests, mocks, spies or fake timers)"
+        : `.only, .skip, .todo, .each, .for, .concurrent, .fails, .skipIf, .runIf, .retry or .repeats, and never ${runner === "vitest" ? "vi" : "jest"} (no mocks, spies or fake timers)`;
   return [
   `Write exactly one new test: one ${call} call, added to one of the selected test files. Do not change, move or remove any existing line: the patch only adds lines.`,
   `Write it as a call of its own, a statement beside its neighbours. A new row in a table of cases that an existing test loops over is not a new test, and verify-test refuses it.`,
@@ -649,6 +654,12 @@ const LIMITS = [
   "Whether the declared assertion checks the oracle's expected value is not checked by the tool; it rests on review of the test."
 ];
 
+/** The first limit, for a `node --test` run: there the test and the reporter are in two processes, and the gap is the channel between them. */
+const NODE_TEST_LIMIT =
+  "Under node:test each test file runs in a process of its own and the reporter in another, which signs its one report with a key only it was given; a report printed by a test never reaches the output, and the key is not in a test's input, environment or arguments. Two things are not closed: a test file's process tells the runner its own results over a channel that is not signed, and it runs as the same user as the reporter, so code written for the purpose can read the reporter's memory through /proc. What holds: before any stage runs, verify-test refuses a test that uses process, a module the file did not already load, the runner's test context or mocks, or that writes to anything it did not make (the checks on the test's code, candidatePatch.ts). A test that does either through a module its file already loads (fs, for example) is not excluded. Review the patch before it is delivered.";
+
+const limitsFor = (runner: string): string[] => (runner === "node:test" ? [NODE_TEST_LIMIT, ...LIMITS.slice(1)] : LIMITS);
+
 export interface CheckedBrief {
   briefDir: string;
   briefCheck: ReturnType<typeof verifyRunFolder>;
@@ -764,7 +775,7 @@ export function opVerifyTest(root: string, opts: VerifyTestOptions, deps: ProbeF
   const fixture = asThisCommand(() => readFixture(run.fixtureBytes));
   if (fixture.baselinePassing === null) refuse("fault_run_invalid", "the fixture records no baseline count, so the whole suite with the new test cannot be checked.");
   const nodeModules = join(sourceRoot, "node_modules");
-  const installed = existsSync(nodeModules) && lstatSync(nodeModules).isDirectory() && realInside(sourceRoot, nodeModules) ? installedRunner(sourceRoot, fixture.runner) : { problem: `${sourceRoot} has no node_modules folder of its own: install the fixture first (inside the boundary).` };
+  const installed = existsSync(nodeModules) && lstatSync(nodeModules).isDirectory() && realInside(sourceRoot, nodeModules) ? installedRunner(sourceRoot, fixture.runner, fixture.node) : { problem: `${sourceRoot} has no node_modules folder of its own: install the fixture first (inside the boundary).` };
   if ("problem" in installed) refuse("not_installed", installed.problem);
   const runnerVersion = "version" in installed ? installed.version : "unknown";
   const statusBefore = trackedStatus(sourceRoot);
@@ -981,7 +992,7 @@ export function opVerifyTest(root: string, opts: VerifyTestOptions, deps: ProbeF
     observed: outcome.observed,
     other_failures_on_fault: outcome.otherFailures,
     earlier_attempts: earlier.map((attempt) => ({ run_id: attempt.run_id, attempt: attempt.attempt, result: attempt.result, reason: attempt.reason })),
-    limits: LIMITS,
+    limits: limitsFor(run.profile.runner.name),
     stages: stageRefs
   };
   writeFileAtomic(join(runDir, "classification.json"), recordBytes(verdict));

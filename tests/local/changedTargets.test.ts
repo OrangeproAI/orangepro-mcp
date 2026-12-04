@@ -185,7 +185,8 @@ const SUMMARY = "sym:lib/label.js#label.summary";
 
 // ---- An ES-module library: counted entry functions that call helpers in other files ----
 
-const COURIER_PACKAGE = JSON.stringify({ name: "courier-kit", version: "1.0.0", type: "module", main: "index.js" }, null, 2) + "\n";
+// An app package: its exported helpers in lib/ stay uncounted, so a change in them is followed to index.js.
+const COURIER_PACKAGE = JSON.stringify({ name: "courier-kit", version: "1.0.0", private: true, type: "module", main: "index.js" }, null, 2) + "\n";
 
 const COURIER_INDEX = `import { padCode } from "./lib/text.js";
 import * as text from "./lib/text.js";

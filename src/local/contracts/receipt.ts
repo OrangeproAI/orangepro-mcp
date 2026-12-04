@@ -145,7 +145,7 @@ export interface RunProfile {
   selected_argv: string[];
   /** The command for the whole suite, when it was asked for. */
   full_suite_argv: string[] | null;
-  runner: { name: "mocha" | "vitest" | "jest"; version: string };
+  runner: { name: "mocha" | "vitest" | "jest" | "node:test"; version: string };
   container: ContainerProfile;
   limits: { stage_deadline_ms: number; build_deadline_ms?: number };
   /** The repository's build, when the fixture names one: what runs in a copy before its tests, and after each change to it. */

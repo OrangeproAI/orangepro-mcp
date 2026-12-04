@@ -94,14 +94,17 @@ describe("way 3 — exported-object method", () => {
     expect(codes(src)).toEqual(["computed_or_nested"]);
   });
   it("reports helper-defined members, unjudgeable owners and ambiguous owners", () => {
-    const helper = "var kit = module.exports = {};\nfunction define(obj, name, getter) { Object.defineProperty(obj, name, { get: getter }); }\ndefine(kit, 'size', function size() { return 1; });\n";
+    // A helper that does more than define a getter cannot be read without guessing.
+    const helper = "var kit = module.exports = {};\nfunction define(obj, name, getter) { log(name); Object.defineProperty(obj, name, { get: getter }); }\ndefine(kit, 'size', function size() { return 1; });\n";
     expect(names(helper)).toEqual([]);
     expect(extract(helper).not_supported).toEqual([{ code: "helper_defined", owner: "kit", name: "size", start_line: 3, end_line: 3 }]);
     expect(codes("var kit = makeKit();\nmodule.exports = kit;\nkit.run = function () { return 1; };\n")).toEqual(["owner_kind"]);
     expect(codes("var kit = module.exports = makeKit();\nkit.run = function () { return 1; };\n")).toEqual(["owner_kind"]);
-    // A function attached to an exported function or component, in either module style.
-    expect(codes("module.exports = make;\nfunction make() { return 1; }\nmake.all = function () { return []; };\n")).toEqual(["owner_kind"]);
-    expect(codes("export function Card() { return null; }\nCard.Header = () => null;\n")).toEqual(["owner_kind"]);
+    // A function attached to an exported function or component the file declares is a member now (item 18), in either module style.
+    expect(codes("module.exports = make;\nfunction make() { return 1; }\nmake.all = function () { return []; };\n")).toEqual([]);
+    expect(names("module.exports = make;\nfunction make() { return 1; }\nmake.all = function () { return []; };\n")).toContain("make.all");
+    expect(codes("export function Card() { return null; }\nCard.Header = () => null;\n")).toEqual([]);
+    expect(names("export function Card() { return null; }\nCard.Header = () => null;\n")).toContain("Card.Header");
     // …but not one attached to something the file keeps to itself.
     expect(codes("function inner() { return 1; }\ninner.cache = function () { return {}; };\nexport function outer() { return inner(); }\n")).toEqual([]);
     expect(codes("var a = {};\nvar b = {};\na.run = function () { return 1; };\nmodule.exports = a;\nif (process.env.ALT) module.exports = b;\n")).toEqual(["ambiguous_owner"]);
@@ -175,11 +178,11 @@ describe("way 5 — unnamed default export", () => {
       expect(sym(src, "default")).toMatchObject({ symbol_kind: "function", seen_by: "unnamed_default_export", shape_form: "unnamed_default" });
     }
   });
-  it("an unnamed default class and the CommonJS twin are not recorded; the twin is reported", () => {
+  it("an unnamed default class is not recorded; the CommonJS twin is the module's default (item 18)", () => {
     expect(names("export default class { run() { return 1; } }\n")).toEqual([]);
-    expect(names("module.exports = function () { return 1; };\n")).toEqual([]);
-    expect(codes("module.exports = function () { return 1; };\n")).toEqual(["unnamed_export"]);
-    expect(codes("module.exports = () => 1;\n")).toEqual(["unnamed_export"]);
+    expect(names("module.exports = function () { return 1; };\n")).toEqual(["default"]);
+    expect(codes("module.exports = function () { return 1; };\n")).toEqual([]);
+    expect(names("module.exports = () => 1;\n")).toEqual(["default"]);
   });
 });
 

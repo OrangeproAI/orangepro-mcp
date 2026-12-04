@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { pickReportableFailureLine } from "./failure-summary.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -187,8 +187,8 @@ function parseArgs(argv) {
       throw new Error(`Missing required --${required.replace(/[A-Z]/g, c => `-${c.toLowerCase()}`)}`);
     }
   }
-  if (!["auto", "vitest", "jest", "mocha"].includes(args.runner)) {
-    throw new Error("--runner must be one of: auto, vitest, jest, mocha");
+  if (!["auto", "vitest", "jest", "mocha", "node:test"].includes(args.runner)) {
+    throw new Error("--runner must be one of: auto, vitest, jest, mocha, node:test");
   }
   if (!REPLACEMENT_MODES.has(args.replacementMode)) {
     throw new Error("--replacement-mode must be one of: return-json, promise-json");
@@ -2219,10 +2219,33 @@ function detectRunner(root, args) {
     hasVitest ? "vitest" : null,
     hasMocha ? "mocha" : null
   ].filter(Boolean);
+  // Node's own runner needs no package. A test file that loads `node:test` is run by it, whatever else
+  // is installed; with no other runner found, a `--test` in the package's test script says the same.
+  if (testFileLoadsNodeTest(args.testAbs)) {
+    return "node:test";
+  }
   if (detected.length === 1) {
     return detected[0];
   }
-  return detected.length > 1 ? preferredRunner(detected, root, args, [pkg, workspacePkg]) : "unknown";
+  if (detected.length === 0) {
+    return [pkg, workspacePkg].some(one => NODE_TEST_SCRIPT_RE.test(testScriptOf(one))) ? "node:test" : "unknown";
+  }
+  return preferredRunner(detected, root, args, [pkg, workspacePkg]);
+}
+
+const NODE_TEST_IMPORT_RE = /(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(\s*)["']node:test["']/;
+const NODE_TEST_SCRIPT_RE = /(?:^|[\s&;|("'])(?:node|tsx)\s+(?:[^&;|]*\s)?--test(?:$|[\s"';&|)=])/;
+
+function testScriptOf(pkg) {
+  return typeof pkg?.scripts?.test === "string" ? pkg.scripts.test : "";
+}
+
+function testFileLoadsNodeTest(testAbs) {
+  try {
+    return testAbs ? NODE_TEST_IMPORT_RE.test(readFileSync(testAbs, "utf8")) : false;
+  } catch {
+    return false;
+  }
 }
 
 const RUNNER_CONFIG_FILES_BY_RUNNER = {
@@ -2547,7 +2570,81 @@ function runMocha({ repoRoot, monoRoot, testRel, mochaBin, timeoutMs, testEnv, a
   };
 }
 
-function runTest({ runner, repoRoot, monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases, reachFile = null }) {
+const NO_RUNNER_FOUND = "no supported test runner found";
+
+function nodeTestReporterPath() {
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  return path.join(scriptDir, "node-test-reporter.mjs");
+}
+
+// The project's own tsx, as the module `node --import` loads: found from the package upward (a workspace
+// keeps it at its root). Null when it is not installed.
+function tsxImportEntry(fromDir) {
+  for (let dir = fromDir; ; dir = path.dirname(dir)) {
+    const pkgFile = path.join(dir, "node_modules", "tsx", "package.json");
+    if (existsSync(pkgFile)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgFile, "utf8"));
+        let entry = pkg.exports?.["."] ?? null;
+        for (let depth = 0; depth < 4 && entry && typeof entry === "object"; depth += 1) {
+          entry = entry.import ?? entry.default;
+        }
+        if (typeof entry === "string" && existsSync(path.join(path.dirname(pkgFile), entry))) {
+          return pathToFileURL(path.join(path.dirname(pkgFile), entry)).href;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+    if (path.dirname(dir) === dir) {
+      return null;
+    }
+  }
+}
+
+// `node --test` on the one test file: the file runs in a process of its own and the reporter in the
+// parent. TypeScript is loaded by the project's own tsx when its test script uses tsx or the test
+// file is TypeScript; nothing else is added to the command.
+function runNodeTest({ repoRoot, sourceRoot, testRel, timeoutMs, testEnv, reachFile }) {
+  const started = performance.now();
+  const reportPath = path.join(repoRoot, `.opro-dynamic-proof-report-${process.pid}-${Date.now()}.json`);
+  const pkgs = [readPackageJson(sourceRoot), readPackageJson(repoRoot)];
+  const wantsTsx = /\.[cm]?tsx?$/.test(testRel) || pkgs.some(pkg => /(?:^|[\s&;|("'/])tsx(?:$|[\s"';&|)])/.test(testScriptOf(pkg)));
+  const nodeArgs = [];
+  if (wantsTsx) {
+    const entry = tsxImportEntry(sourceRoot) ?? tsxImportEntry(repoRoot);
+    if (!entry) {
+      throw new Error(`node:test runner binary not found: tsx is not installed, and ${testRel} needs it to load under node --test`);
+    }
+    nodeArgs.push("--import", entry);
+  }
+  nodeArgs.push("--test", `--test-reporter=${nodeTestReporterPath()}`, "--test-reporter-destination=stdout", testRel);
+  const result = spawnSync(process.execPath, nodeArgs, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    timeout: timeoutMs,
+    env: sanitizedEnv({ ...testEnv, OPRO_DYNAMIC_PROOF_REPORT: reportPath, ...reachEnv(reachFile) })
+  });
+  const elapsedMs = Math.round(performance.now() - started);
+  const report = existsSync(reportPath) ? parseVitestJsonReport(readFileSync(reportPath, "utf8")) : null;
+  rmSync(reportPath, { force: true });
+  return {
+    exitCode: result.status ?? 1,
+    signal: result.signal ?? null,
+    timedOut: Boolean(result.error && result.error.code === "ETIMEDOUT"),
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
+    report,
+    elapsedMs,
+    cwd: repoRoot
+  };
+}
+
+function runTest({ runner, repoRoot, sourceRoot = repoRoot, monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases, reachFile = null }) {
+  if (runner === "node:test") {
+    return runNodeTest({ repoRoot, sourceRoot, testRel, timeoutMs, testEnv, reachFile });
+  }
   if (runner === "vitest") {
     return runVitest({ repoRoot, monoRoot, testRel, vitestBin, vitestConfigRel, timeoutMs, testEnv, aliases, reachFile });
   }
@@ -2562,7 +2659,7 @@ function runTest({ runner, repoRoot, monoRoot, testRel, vitestBin, jestBin, moch
     signal: null,
     timedOut: false,
     stdout: "",
-    stderr: "Unsupported or unknown test runner",
+    stderr: NO_RUNNER_FOUND,
     report: null,
     elapsedMs: 0,
     cwd: repoRoot
@@ -2829,7 +2926,8 @@ function classify({ baseline, mutant, testRel, repoRoot, reach = null, method = 
     return {
       status: "unrunnable",
       proven: false,
-      reason: "baseline test did not pass"
+      // Nothing was run when no runner could be told: say that, not that a test failed.
+      reason: baseline.stderr === NO_RUNNER_FOUND ? `${NO_RUNNER_FOUND} for ${testRel} (this proof runs Jest, Vitest, Mocha and node:test)` : "baseline test did not pass"
     };
   }
   // A clean exit in which no test ran, or that left no report to show what ran (a process.exit in a hook
@@ -2924,7 +3022,7 @@ function runProof(args, root, binding) {
   try {
     // A named build runs in each copy before its test: the original as it is, the other after the fault.
     const buildTimes = buildArgv ? { command: buildArgv, baseline_ms: runBuildInCopy(buildArgv, baselineCopy.repoRoot, buildTimeoutMs, "original"), mutant_ms: null } : null;
-    const baseline = runTest({ runner, repoRoot: baselineCopy.repoRoot, monoRoot: baselineCopy.monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases: baselineCopy.aliases });
+    const baseline = runTest({ runner, sourceRoot: root, repoRoot: baselineCopy.repoRoot, monoRoot: baselineCopy.monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases: baselineCopy.aliases });
     let boundPlan = null;
     // An exact edit keeps a function's own code, so a marker has no body to open; it carries none.
     const marked = !binding?.edit && REACH_MARKER_ON;
@@ -2936,7 +3034,7 @@ function runProof(args, root, binding) {
     if (buildArgv) buildTimes.mutant_ms = runBuildInCopy(buildArgv, mutantCopy.repoRoot, buildTimeoutMs, "faulty");
     // The reach file lives beside the copy, never inside the repository the test sees.
     const reachFile = marked ? createReachFile(mutantCopy.tmpRoot) : null;
-    const mutant = runTest({ runner, repoRoot: mutantCopy.repoRoot, monoRoot: mutantCopy.monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases: mutantCopy.aliases, reachFile });
+    const mutant = runTest({ runner, sourceRoot: root, repoRoot: mutantCopy.repoRoot, monoRoot: mutantCopy.monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases: mutantCopy.aliases, reachFile });
     const reach = marked ? readReach(reachFile, testAbs) : null;
     const verdict = classify({ baseline, mutant, testRel, repoRoot: mutantCopy.repoRoot, reach, method: args.method });
     return {

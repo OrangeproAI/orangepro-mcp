@@ -134,7 +134,7 @@ export function sha256Hex(bytes: Uint8Array): string {
 export function declaredNameOf(site: Pick<FunctionSite, "name" | "aliases" | "shape_form" | "statement" | "fn" | "body">, text: string): string | null {
   if (!site.fn || !site.body) return null;
   const signature = text.slice(Math.min(site.statement[0], site.fn[0]), site.body[0]);
-  if (site.shape_form === "unnamed_default") return /^export\s+default\b/.test(signature) ? "default" : null;
+  if (site.shape_form === "unnamed_default") return /^(?:export\s+default\b|(?:exports\s*=\s*)?module\.exports\s*=)/.test(signature) ? "default" : null;
   const last = (name: string) => name.split(".").filter(Boolean).pop() ?? name;
   for (const name of [site.name, ...(site.aliases ?? [])].map(last)) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

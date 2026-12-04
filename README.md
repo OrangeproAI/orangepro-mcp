@@ -290,7 +290,7 @@ Optional. Put it in `.orangepro/config.json` in the repository, or in `~/.orange
 ## Language support
 | Language | Map functions | Link tests that call them | Draft tests | Mutation proof |
 |----------|:-:|:-:|:-:|:-:|
-| TypeScript / JavaScript | ✓ | ✓ | ✓ Jest, Vitest, Mocha | ✓ Jest, Vitest, Mocha |
+| TypeScript / JavaScript | ✓ | ✓ | ✓ Jest, Vitest, Mocha | ✓ Jest, Vitest, Mocha, `node:test` |
 | Python | ✓ | ✓ | ✓ pytest | ✓ pytest |
 | Go | ✓ | ✓ | ✓ `*_test.go` | ✓ `go test` |
 | Java | ✓ | ✓ | ✓ JUnit 4 and 5 | ✓ Maven with JUnit 5 only |

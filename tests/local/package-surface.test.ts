@@ -36,6 +36,8 @@ const ALLOWLIST = [
   "scripts/spikes/chain-vitest-reporter.mjs",
   "scripts/spikes/chain-jest-reporter.cjs",
   "scripts/spikes/chain-vite-loader.mjs",
+  "scripts/spikes/node-test-reporter.mjs",
+  "scripts/spikes/chain-tsx-check.mjs",
   "scripts/spikes/python-dynamic-proof-spike.mjs",
   "scripts/spikes/python-mutate.py",
   // Go + Java dynamic-proof spikes + their mutators — resolved from scripts/ at prove
@@ -117,6 +119,8 @@ describe("public package surface is local-only", () => {
   "scripts/spikes/chain-vitest-reporter.mjs",
   "scripts/spikes/chain-jest-reporter.cjs",
   "scripts/spikes/chain-vite-loader.mjs",
+  "scripts/spikes/node-test-reporter.mjs",
+  "scripts/spikes/chain-tsx-check.mjs",
   "scripts/spikes/python-dynamic-proof-spike.mjs",
   "scripts/spikes/python-mutate.py",
   "scripts/spikes/go-dynamic-proof-spike.mjs",

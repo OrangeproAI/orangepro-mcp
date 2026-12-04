@@ -209,7 +209,7 @@ const RUNNER_CONTROL = new Set(["only", "skip", "retries"]);
 // The same for a Vitest or Jest file: forms that focus, skip, repeat or multiply a test, or change how its failure counts.
 const RUNNER_CONTROL_CONFIGURED = new Set([...RUNNER_CONTROL, "todo", "each", "for", "concurrent", "sequential", "fails", "failing", "skipIf", "runIf", "retry", "repeats", "extend"]);
 // The runner's own helper objects: mocks, spies and fake timers stand in for the behavior a test is about.
-const RUNNER_HELPERS: Record<string, string> = { vitest: "vi", jest: "jest" };
+const RUNNER_HELPERS: Record<string, string> = { vitest: "vi", jest: "jest", "node:test": "mock" };
 const OBJECT_WRITERS = new Set(["assign", "defineProperty", "defineProperties", "setPrototypeOf"]);
 // Built-in constructors whose `new` always makes a new object.
 const SAFE_CONSTRUCTORS = new Set([
@@ -371,7 +371,7 @@ function assertionNameNode(call: ts.CallExpression, bound: Set<string>): ts.Node
  * load, no name through which a test reaches its runner or the module system, and no change to
  * anything the test did not make itself. Names are resolved by scope.
  */
-export function readNewTest(args: { path: string; patched: Buffer; original: Buffer; added: AppliedPatch["added"]; runner?: "mocha" | "vitest" | "jest" }): NewTest {
+export function readNewTest(args: { path: string; patched: Buffer; original: Buffer; added: AppliedPatch["added"]; runner?: "mocha" | "vitest" | "jest" | "node:test" }): NewTest {
   const runner = args.runner ?? "mocha";
   const testCalls = runner === "mocha" ? ["it"] : ["it", "test"];
   const callWords = testCalls.map((name) => `${name}(…)`).join(" or ");
@@ -409,6 +409,17 @@ export function readNewTest(args: { path: string; patched: Buffer; original: Buf
   if (newCalls.length === 0) refuse("candidate_invalid", `the patch adds no ${callWords} call; it must add exactly one, as a call of its own (a new row in a table of cases that an existing test loops over is not a new test).`);
   if (newCalls.length !== 1) refuse("candidate_invalid", `the patch adds ${newCalls.length} ${callWords} calls; it must add exactly one.`);
   const call = newCalls[0]!;
+  if (runner === "node:test") {
+    // node:test hands a test its own context (subtests, mocks, skip and todo at run time) and takes options
+    // that skip it, mark it todo or change its time limit. A new test is a title and a function that takes nothing.
+    const fn = call.arguments[1];
+    if (call.arguments.length !== 2 || !fn || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn))) {
+      refuse("candidate_invalid", `the new ${call.expression.getText(src)}(…) call must be a title and a function, with no options (${where(call)}).`);
+    }
+    if ((fn as ts.ArrowFunction | ts.FunctionExpression).parameters.length > 0) {
+      refuse("candidate_invalid", `the new test's function takes a parameter (${where(call)}): a new test may not use the runner's test context (subtests such as t.test(…), mocks, skip or todo) or a callback.`);
+    }
+  }
   // A statement of its own, wholly new: it cannot take over a chained call of an existing statement.
   const statement = call.parent;
   if (!ts.isExpressionStatement(statement) || statement.expression !== call) refuse("candidate_invalid", `the new it(…) call is not a statement of its own (${where(call)}).`);
