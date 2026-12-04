@@ -16,8 +16,8 @@ describe("local MCP server", () => {
 
     expect(record?.description).toContain("static diagnostics");
     expect(record?.description).toContain("public Proven requires orangepro_prove");
-    expect(prove?.description).toContain("dynamic targeted-proof oracle");
-    expect(prove?.description).toContain("Public Proven closes only when baseline green");
+    expect(prove?.description).toContain("targeted mutation proof");
+    expect(prove?.description).toContain("Public Proven closes only when the test was green on the original");
     expect(Object.keys(prove.inputSchema?.shape ?? {})).toEqual(
       expect.arrayContaining([
         "target_symbol",

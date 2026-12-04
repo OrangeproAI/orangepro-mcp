@@ -5,7 +5,7 @@
   ],
   "name": "orangepro-mcp",
   "display_name": "OrangePro MCP",
-  "description": "Find behavioral test gaps, generate grounded integration tests, and prove them via mutation kill. Local-first MCP server powered by a knowledge graph.",
+  "description": "Catches behavior regressions after merge, before release. Finds test gaps, generates grounded tests, and proves them with targeted mutation proof. Local-first MCP server with an evidence graph.",
   "categories": ["Testing & QA Tools", "Code Analysis", "Developer Tools"],
   "author": {
     "name": "OrangeproAI",
@@ -18,7 +18,7 @@
   "features": [
     "test-gap-analysis",
     "integration-test-generation",
-    "mutation-testing",
+    "targeted-mutation-proof",
     "knowledge-graph",
     "behavior-coverage"
   ]

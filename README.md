@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>See which code your tests really protect. Prove it by breaking the code on purpose.</strong>
+  <strong>Catches behavior regressions after merge, before release. See which code your tests really protect. Prove it by breaking the code on purpose.</strong>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 
 ---
 
-OrangePro maps every public function in your repository, links each one to the tests that actually call it, and ranks what's left by what it can break. For a test you care about, it breaks the function in an isolated copy and checks that the test fails. It runs on your machine, uses no AI model for scoring, and sends nothing to OrangePro. Mapping, gap ranking and proof work with no model key. Drafting a test with real assertions needs a model provider; with no key, `provider: deterministic` returns placeholders only (see Model setup under [Reference](#reference)).
+OrangePro catches behavior regressions after merge, before release. It maps every public function in your repository, links each one to the tests that actually call it, and ranks what's left by what it can break. For a test you care about, it breaks the function in an isolated copy and checks that the test fails at its own assertion. It runs on your machine, uses no AI model for scoring, and sends nothing to OrangePro. Mapping, gap ranking and proof work with no model key. Drafting a test with real assertions needs a model provider; with no key, `provider: deterministic` returns placeholders only (see Model setup under [Reference](#reference)).
 
 ```bash
 npx -y @orangepro/mcp-server@latest start .

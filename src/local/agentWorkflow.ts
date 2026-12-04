@@ -55,8 +55,9 @@ export function buildAgentWorkflowPack(cliPath: string, client: AgentClient = "g
     agent_instructions: [
       "Before writing tests, call OrangePro on the local checkout.",
       "Start with `orangepro_start`; it preflights large repos, builds the graph, applies weak AI grounding and AI candidate flows only when a provider is configured, writes behavior-coverage.html + rtm.md, and returns next actions.",
-      "For PR work after start, use `orangepro_generate_tests` with `base_ref=main`; do not invent a PR if there is no diff.",
-      "For baseline work after start, use `orangepro_find_test_gaps`, choose a high-priority gap, then call `orangepro_generate_tests` for that target.",
+      "OrangePro runs after merge, on the merged build, before release. It is not a pull-request or release gate.",
+      "After start, use `orangepro_find_test_gaps`, choose a high-priority gap, then call `orangepro_generate_tests` for that target.",
+      "To focus on what changed versus a git ref, pass `base_ref`; do not invent a diff if there is none.",
       "Use only generated tests that include `run_hints`; grounded drafts are context, not runnable claims.",
       "Write each runnable test body to its `suggested_path`, run its `run_command` from the owning package, then call the returned `prove_run` args after a pass to attempt public Proven. Use `record_run` only for static diagnostics.",
       "Report pass/fail with stack traces; if the command fails because dependencies or tools are missing, report the setup issue instead of editing around it.",

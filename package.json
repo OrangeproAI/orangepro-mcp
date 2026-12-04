@@ -2,7 +2,7 @@
   "name": "@orangepro/orangepro-mcp",
   "version": "0.2.63",
   "private": false,
-  "description": "OrangePro (`opro`) — a local-first, BYOK CLI + MCP server that builds an evidence graph from a local checkout, ingests runtime coverage, and generates grounded tests. Metadata-only exports; no source upload; generated tests stay local.",
+  "description": "Catches behavior regressions after merge, before release. Local-first BYOK CLI + MCP (`opro`): evidence graph from a local checkout, runtime coverage, grounded tests, and targeted mutation proof. Metadata-only exports; no source upload; tests stay local.",
   "license": "MIT",
   "author": "OrangePro",
   "homepage": "https://orangepro.ai",
@@ -26,7 +26,9 @@
     "behavior-coverage",
     "integration-tests",
     "dynamic-proof",
-    "code-analysis"
+    "code-analysis",
+    "post-merge",
+    "regression-detection"
   ],
   "files": [
     "dist/local",

@@ -3,7 +3,7 @@
   "version": "0.2.63",
   "mcpName": "ai.orangepro/mcp",
   "private": false,
-  "description": "OrangePro finds test gaps, generates grounded tests, and proves them with targeted mutation proof. Local-first; no OrangePro-hosted service or repo upload. Optional BYOK generation sends redacted grounded context directly to the user's own model provider.",
+  "description": "Catches behavior regressions after merge, before release. Finds test gaps, generates grounded tests, and proves them with targeted mutation proof. No OrangePro-hosted service or repo upload; optional BYOK sends redacted context to the user's provider.",
   "license": "MIT",
   "author": "OrangePro",
   "homepage": "https://orangepro.ai",
@@ -27,7 +27,9 @@
     "dynamic-proof",
     "code-analysis",
     "byok",
-    "ai-testing"
+    "ai-testing",
+    "post-merge",
+    "regression-detection"
   ],
   "type": "module",
   "bin": {
