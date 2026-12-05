@@ -143,7 +143,8 @@ import {
   type TargetDescription,
   type TargetRecord
 } from "./contracts/targetRecord.js";
-import { locationArgs, locationOf, type SourceLocation } from "./contracts/location.js";
+import { locationArgs, locationEditArgs, locationOf, type SourceLocation } from "./contracts/location.js";
+import { editForTarget, planEdit, type FaultEditInput } from "./contracts/faultRecord.js";
 import { verifyTargetRecord } from "./changedTargets.js";
 import { applyAiLinks, generateAiLinks, summarizeAiLinks, type AiLinkedSummary, type AiLinksResult } from "./aiGraph/links.js";
 import { applyAiFlows, generateAiFlows, isValidStoredCandidateFlowMeta, revalidateCandidateFlowMeta, type AiFlowsResult } from "./flows/llmFlowDiscovery.js";
@@ -271,6 +272,11 @@ export interface DynamicProofOptions {
   method?: string;
   /** TS/JS: required inert sentinel body. Go: unused (Go derives its own sentinel). */
   replacement?: string;
+  /**
+   * TS/JS: the fault as one exact edit inside the target function, in the format `probe-fault --fault-edit`
+   * takes. Given in place of `replacement`: the function keeps its own code apart from that edit.
+   */
+  fault_edit?: FaultEditInput;
   replacement_mode?: DynamicProofReplacementMode;
   runner?: DynamicProofTestRunner;
   /** Python-only custom no-shell command; explicit runner wins when provided. */
@@ -346,6 +352,8 @@ export class ProofRefusalError extends Error {
 
 /** What `preview: true` returns instead of a proof: the diff only. */
 export interface DynamicProofPreview {
+  /** The function's own position: what an edit file for `--fault-edit` must repeat as its `location`. */
+  location?: SourceLocation;
   preview: true;
   target_symbol: string;
   /** Workspace-relative target file. */
@@ -379,6 +387,10 @@ export interface DynamicProofOracleSummary {
   method?: string;
   baseline?: { exitCode?: number; timedOut?: boolean; failureSummary?: string | null };
   mutant?: { exitCode?: number; timedOut?: boolean; assertionFailure?: boolean };
+  /** What to try next when the original run could not load its packages (JS/TS proof script). */
+  hint?: string;
+  /** The workspace package the proof ran from when the given root named no test runner. */
+  packageRoot?: string;
   medianProofMs?: number | null;
   /** The per-run time limit the proof script used (each language has its own default). */
   timeoutMs?: number;
@@ -2252,18 +2264,57 @@ export function opDynamicProof(
     const { targetAbs, bound } = tsjs as TsJsProofPlan;
     if (!bound) throw new Error(`prove: ${target} reached the proof runner without an exact position.`);
     if (!opts.preview && !opts.test_path) throw new Error("prove requires --test <path>.");
-    if (opts.replacement === undefined) throw new Error("prove requires --replacement <sentinel>.");
+    if (opts.fault_edit && opts.replacement) throw new Error("prove takes --replacement or --fault-edit, not both.");
+    if (!opts.fault_edit && opts.replacement === undefined) throw new Error("prove requires --replacement <sentinel>.");
+    // An exact edit is checked here, before anything runs: it must name this function's own position, lie
+    // inside its body, change something, and leave a file that still parses.
+    let editPlan: { args: string[]; site: { start: number; end: number }; diff: string; mutatedSha256: string } | null = null;
+    if (opts.fault_edit) {
+      const own = editForTarget(opts.fault_edit, bound.location);
+      if (!own.ok) throw new ProofRefusalError("edit_mismatch", own.message);
+      const planned = planEdit(readFileSync(targetAbs), bound.target, targetRel, own.edit);
+      if (!planned.ok) throw new ProofRefusalError(planned.refused === "not_parsable" ? "edit_mismatch" : planned.refused, planned.message);
+      if (!planned.plan.parses) throw new ProofRefusalError("edit_mismatch", "the file does not parse with this edit applied, so it is not a fault a test could be judged against.");
+      editPlan = {
+        args: locationEditArgs({
+          start: planned.plan.site.bytes.start,
+          end: planned.plan.site.bytes.end,
+          original_sha256: planned.plan.original_site_sha256,
+          replacement: planned.plan.replacement_text,
+          planned_sha256: planned.plan.mutated_file_sha256
+        }),
+        site: planned.plan.site.bytes,
+        diff: planned.plan.diff,
+        mutatedSha256: planned.plan.mutated_file_sha256
+      };
+    }
     testRel = opts.test_path ? toWorkspaceRel(sourceRoot, resolveContained(sourceRoot, opts.test_path)) : "";
-    replacementMode = opts.replacement_mode ?? "return-json";
+    replacementMode = editPlan ? `fault-edit:${editPlan.mutatedSha256.slice(0, 12)}` : (opts.replacement_mode ?? "return-json");
     runner = opts.runner ?? "auto";
-    if (replacementMode !== "return-json" && replacementMode !== "promise-json") {
+    if (!editPlan && replacementMode !== "return-json" && replacementMode !== "promise-json") {
       throw new Error("prove --replacement-mode must be one of: return-json, promise-json.");
     }
+    if (editPlan && opts.replacement_mode !== undefined) throw new Error("prove --replacement-mode does not apply to --fault-edit.");
     if (runner === "pytest") {
       throw new Error("prove --runner pytest requires a Python target.");
     }
     if (runner !== "auto" && runner !== "vitest" && runner !== "jest" && runner !== "mocha" && runner !== "node:test") {
       throw new Error("prove --runner must be one of: auto, vitest, jest, mocha, node:test.");
+    }
+    if (opts.preview && editPlan) {
+      // The planned edit's own diff: nothing is copied or run.
+      return {
+        preview: true,
+        target_symbol: target,
+        target: targetRel,
+        mutation_route: bound.location.route,
+        location: bound.location,
+        diff: editPlan.diff,
+        file_sha256: bound.target.file_sha256,
+        mutated_sha256: editPlan.mutatedSha256,
+        changed_bytes: { start: editPlan.site.start, end: editPlan.site.end },
+        checkout_unchanged: true
+      };
     }
     if (opts.preview) {
       // The diff only: no test run, no ledger record.
@@ -2275,7 +2326,7 @@ export function opDynamicProof(
         "--method",
         method,
         "--replacement",
-        opts.replacement,
+        opts.replacement ?? "",
         "--replacement-mode",
         replacementMode,
         ...bound.args,
@@ -2292,6 +2343,8 @@ export function opDynamicProof(
         target_symbol: target,
         target: targetRel,
         mutation_route: bound.location.route,
+        // The function's own position, as an edit file for --fault-edit must repeat it.
+        location: bound.location,
         diff: shown.diff,
         file_sha256: bound.target.file_sha256,
         mutated_sha256: shown.bound.mutatedSha256,
@@ -2308,10 +2361,7 @@ export function opDynamicProof(
       targetRel,
       "--method",
       method,
-      "--replacement",
-      opts.replacement,
-      "--replacement-mode",
-      replacementMode,
+      ...(editPlan ? [] : ["--replacement", opts.replacement ?? "", "--replacement-mode", replacementMode]),
       "--runner",
       runner,
       "--json"
@@ -2331,8 +2381,8 @@ export function opDynamicProof(
 
     const scriptPath = dynamicProofSpikePath();
     const startedAt = Date.now();
-    args.push(...bound.args);
-    const boundRun = runBoundSpike(deps.dynamicProofRunner ?? defaultDynamicProofRunner, args, sourceRoot, targetAbs, targetRel, bound.target.file_sha256, bound.body);
+    args.push(...bound.args, ...(editPlan ? editPlan.args : []));
+    const boundRun = runBoundSpike(deps.dynamicProofRunner ?? defaultDynamicProofRunner, args, sourceRoot, targetAbs, targetRel, bound.target.file_sha256, editPlan ? editPlan.site : bound.body);
     oracle = boundRun.oracle;
     oracle.diagnostics = runnerProcessDiagnostics(boundRun.run, args, sourceRoot, scriptPath, startedAt, oracle);
     mutationRoute = bound.location.route;
@@ -2350,7 +2400,8 @@ export function opDynamicProof(
     // Derived from the targeted mutation kill: if the credited subject is mocked/replaced,
     // mutating its real body cannot cause the same test to fail at an assertion.
     target_not_mocked: closed,
-    sentinel: oracle.mutation?.sentinel ?? oracle.replacementMode ?? replacementMode,
+    // An exact edit is recorded as what it was (with the hash of the file it made), never as a whole-body return.
+    sentinel: replacementMode.startsWith("fault-edit:") ? replacementMode : (oracle.mutation?.sentinel ?? oracle.replacementMode ?? replacementMode),
     ...(oracle.mutation?.source ? { sentinel_source: oracle.mutation.source } : {}),
     runner: oracle.runner ?? runner,
     test_path: oracle.test ?? testRel,
@@ -2388,7 +2439,7 @@ export function opDynamicProof(
       // The build that ran in each copy, with its time, when one was named.
       ...((oracle as { build?: unknown }).build ? { build: (oracle as { build?: DynamicProofOracleSummary["build"] }).build } : {}),
       runner: oracle.runner,
-      replacementMode: oracle.replacementMode,
+      replacementMode: replacementMode.startsWith("fault-edit:") ? replacementMode : oracle.replacementMode,
       test: oracle.test,
       target: oracle.target,
       method: oracle.method,
@@ -2407,8 +2458,13 @@ export function opDynamicProof(
         }
         : undefined,
       mutant: oracle.mutant
+        // The faulty run's own failure text is never returned: an assertion message can quote the repository's data.
         ? { exitCode: oracle.mutant.exitCode, timedOut: oracle.mutant.timedOut, assertionFailure: oracle.mutant.assertionFailure }
         : undefined,
+      // What to try next when the original run could not load its packages, and the package the proof
+      // ran from when the given root named no test runner. Both return-only.
+      ...(typeof oracle.hint === "string" ? { hint: oracle.hint } : {}),
+      ...(typeof oracle.packageRoot === "string" ? { package_root: oracle.packageRoot } : {}),
       medianProofMs: oracle.medianProofMs,
       ...(typeof oracle.timeoutMs === "number" ? { timeoutMs: oracle.timeoutMs } : {})
     }

@@ -59,7 +59,8 @@ const SENTINEL_MODE_LABELS = new Set(["return-json", "promise-json", "go-zero-re
  */
 export function proofSentinelText(sentinel: string | undefined): string | undefined {
   const value = sentinel?.trim();
-  if (!value || SENTINEL_MODE_LABELS.has(value)) return undefined;
+  // An exact edit (`fault-edit:<hash>`) is not a replacement value either.
+  if (!value || SENTINEL_MODE_LABELS.has(value) || value.startsWith("fault-edit:")) return undefined;
   return /^return\b/.test(value) ? value : `return ${value}`;
 }
 

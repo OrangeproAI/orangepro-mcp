@@ -17,6 +17,8 @@ import type { GraphNode } from "../../src/local/graph/ontology.js";
 import { loadLedger } from "../../src/local/ledger.js";
 import { defaultDynamicProofRunner, opAnalyze, opDynamicProof, opInit, opProveLoop, ProofRefusalError } from "../../src/local/operations.js";
 import type { DynamicProofRunner, ProveLoopOptions, ProveLoopResult } from "../../src/local/operations.js";
+import type { FaultEditInput } from "../../src/local/contracts/faultRecord.js";
+import type { SourceLocation } from "../../src/local/contracts/location.js";
 import { loadGraph, saveGraph, workspacePaths } from "../../src/local/workspace.js";
 
 // Bound mutation (pre-registration A1, section G): a member written `owner.name = function`
@@ -1862,5 +1864,81 @@ describe("auto-prove — the two new reasons and the refused shapes", { timeout:
     const result = await autoProve(W, { existingOnly: true }, { ...deps, proveLoop });
     expect([...asked].sort()).toEqual(["sym:lib/tools.js#me", "sym:lib/tools.js#name", "sym:lib/tools.js#relabel"]);
     expect(result.skipped.filter((s) => (s.target_symbol ?? "").startsWith("sym:lib/tools.js#"))).toEqual([]);
+  });
+});
+
+// A fault as one exact edit inside the function (`opro prove --fault-edit`), in the format probe-fault takes.
+// The edit is checked against the function's own location before anything runs; the real script then
+// writes exactly that edit in its own copy and runs the test on both.
+describe("opDynamicProof — a fault given as one exact edit", { timeout: 120_000 }, () => {
+  const TARGET = "sym:lib/basket.js#basket.total";
+  const OLD = "}, 0);";
+
+  function locationOfTotal(W: string): SourceLocation {
+    const shown = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "", replacement: KILL, preview: true }, deps) as { preview: true; location?: SourceLocation };
+    expect(shown.preview).toBe(true);
+    expect(shown.location).toMatchObject({ file: "lib/basket.js", route: "bound" });
+    return shown.location!;
+  }
+
+  function editIn(W: string, replacement: string, old = OLD): FaultEditInput {
+    const location = locationOfTotal(W);
+    const bytes = readFileSync(path.join(W, "lib/basket.js"));
+    const start = bytes.indexOf(old, location.body.start);
+    expect(start).toBeGreaterThan(location.body.start);
+    return {
+      location: { ...location, edit: { start, end: start + Buffer.byteLength(old), original_sha256: sha256(Buffer.from(old)), replacement } },
+      original_text: old
+    };
+  }
+
+  it("previews the edit's own diff and writes nothing", () => {
+    const W = makeWorkspace();
+    const before = snapshot(W);
+    const shown = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "", fault_edit: editIn(W, "}, 1);"), preview: true }, deps) as { preview: true; diff: string; changed_bytes: { start: number; end: number } };
+    expect(shown.diff).toContain("-  return items.reduce(function (sum, item) { return sum + item.price; }, 0);");
+    expect(shown.diff).toContain("+  return items.reduce(function (sum, item) { return sum + item.price; }, 1);");
+    expect(shown.changed_bytes.end - shown.changed_bytes.start).toBe(OLD.length);
+    expect(snapshot(W)).toEqual(before);
+  });
+
+  it("proves with the edit: the function keeps its own code, and the test fails at its assertion", () => {
+    const W = makeWorkspace();
+    const source = readFileSync(path.join(W, "lib/basket.js"));
+    const result = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/basket.test.js", fault_edit: editIn(W, "}, 1);"), runner: "mocha" }, deps) as {
+      oracle: { status: string; proven: boolean; replacementMode?: string };
+      record: { closed: boolean; target_symbol: string };
+    };
+    expect(result.oracle.proven).toBe(true);
+    expect(result.record).toMatchObject({ target_symbol: TARGET, closed: true });
+    expect(JSON.stringify(result.record)).toContain("fault-edit:");
+    expect(readFileSync(path.join(W, "lib/basket.js")).equals(source)).toBe(true);
+  });
+
+  it("an edit the test does not notice is never Proven", () => {
+    const W = makeWorkspace();
+    const result = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/basket.test.js", fault_edit: editIn(W, "}, 0 + 0);"), runner: "mocha" }, deps) as {
+      oracle: { proven: boolean };
+      record: { closed: boolean };
+    };
+    expect(result.oracle.proven).toBe(false);
+    expect(result.record.closed).toBe(false);
+  });
+
+  it("refuses, before any copy, an edit that is not this function's, changes nothing, or comes with a replacement", () => {
+    const W = makeWorkspace();
+    const good = editIn(W, "}, 1);");
+    const run = (opts: Partial<Parameters<typeof opDynamicProof>[1]>): unknown => {
+      const { calls, runner } = recordingRunner();
+      try {
+        return opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/basket.test.js", ...opts }, { ...deps, dynamicProofRunner: runner });
+      } finally {
+        expect(calls).toEqual([]);
+      }
+    };
+    expect(refusalOf(() => run({ fault_edit: { ...good, location: { ...good.location, name: "basket.other" } } })).code).toBe("edit_mismatch");
+    expect(refusalOf(() => run({ fault_edit: editIn(W, OLD) })).code).toBe("no_op_mutation");
+    expect(() => run({ fault_edit: good, replacement: KILL })).toThrow(/--replacement or --fault-edit, not both/);
+    expect(() => run({ fault_edit: good, replacement_mode: "promise-json" })).toThrow(/does not apply to --fault-edit/);
   });
 });

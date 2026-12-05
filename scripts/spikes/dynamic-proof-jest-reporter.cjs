@@ -51,7 +51,11 @@ class DynamicProofJestReporter {
     const report = {
       testResults: (results.testResults ?? []).map(file => ({
         name: file.testFilePath ?? file.name ?? "",
-        assertionResults: (file.testResults ?? file.assertionResults ?? []).map(normalizeAssertion)
+        assertionResults: (file.testResults ?? file.assertionResults ?? []).map(normalizeAssertion),
+        // A file that could not be loaded or compiled has no test results, only this message.
+        ...(typeof file.failureMessage === "string" && file.failureMessage.trim() && !(file.testResults ?? []).length
+          ? { message: file.failureMessage.replace(/\u001b\[[0-9;]*m/g, "").replace(/^\s*● Test suite failed to run\s*/, "") }
+          : {})
       }))
     };
     const body = `${JSON.stringify(report, null, 2)}\n`;
