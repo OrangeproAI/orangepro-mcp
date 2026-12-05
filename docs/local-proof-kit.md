@@ -549,6 +549,38 @@ one after the fault, each before its test. Nothing goes through a shell. A build
 past `--build-timeout-ms` (default 300000), makes the proof unrunnable with that reason. When a test
 never ran the function and no build was named, `opro prove` prints a hint saying so.
 
+**How `prove` fits the repository it runs in (TypeScript/JavaScript).**
+
+- **A replacement that compiles.** In a TypeScript file the replacement's `return` line is written
+  under a `// @ts-ignore` line, so the constant compiles whatever the function's declared return type
+  is (nothing, a promise of nothing, a type parameter). What runs is unchanged, and a JavaScript file
+  gets no extra line. If a fault still does not compile, the result says "the fault did not compile
+  under the repository's type check, so no test ran against it"; that is never a catch.
+- **One exact edit in place of a whole-body replacement.** `--fault-edit <file.json>` takes the fault
+  as a single edit inside the function, in the format `probe-fault --fault-edit` takes: the function's
+  `location` with an `edit` (`start`, `end`, `original_sha256`, `replacement`) and the `original_text`
+  at that place. `opro prove --preview --json` prints the function's `location`. The edit is checked
+  before anything runs: it must be this function's own position, lie inside its body, change
+  something, and leave a file that parses. The ledger records it as `fault-edit:<hash of the edited
+  file>`. An exact edit carries no run marker, so a test that passes on it reads "reach unknown".
+  CLI only.
+- **Jest's module flag.** When the package's own script starts Jest with
+  `--experimental-vm-modules` (as a Node argument or in `NODE_OPTIONS`), the proof starts Jest the
+  same way. `--test-env NODE_OPTIONS=--experimental-vm-modules` gives it by hand. No other flag is
+  taken from a script.
+- **The package's own Jest config.** A `jest.config.ts`, `.mts`, `.cts` or `.mjs` is used as it is.
+  `--jest-config <path>` and `--vitest-config <path>` name a config by hand.
+- **A workspace root.** When the folder `prove` runs in names no test runner and the test and the
+  target sit in one workspace package that does, the proof runs from that package and the result
+  names it (`package_root`).
+- **Why a run failed.** A failed original run carries the first line of the runner's own error
+  (`baseline.failureSummary`), including a compiler's message for a test file that could not be
+  loaded; a run that passed carries none. When the original run could not load its packages and
+  `--link-node-modules` was not given, the result adds a `hint` to run again with it. The faulty
+  run's own failure text is not returned (an assertion message can quote the repository's data);
+  its `reason` says whether it failed at an assertion, did not compile, or failed some other way.
+  None of this text is written to the ledger.
+
 **A workspace, and a build after a change.** A repository of several packages often has a
 `node_modules` in each package and tests that import a sibling's built files.
 - Every `node_modules` folder of the checkout (the root's and each package's own) is mounted

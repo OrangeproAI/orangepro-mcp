@@ -29,10 +29,19 @@ const REACH_MARKER_LINES = [
   `try { process.getBuiltinModule("node:fs").appendFileSync(process.env.${REACH_ENV}, "${REACH_RECORD}\\n"); } catch (oproReachError) {}`
 ];
 
+// A TypeScript file is checked by the compiler in many test runs. The constant a replacement returns need
+// not fit the function's declared return type (nothing, a promise of nothing, a type parameter), so in a
+// TypeScript file the return line carries the same `// @ts-ignore` the marker does. What runs is unchanged.
+const TYPESCRIPT_FILE = /\.(?:ts|tsx|mts|cts)$/i;
+function isTypeScriptFile(file) {
+  return typeof file === "string" && TYPESCRIPT_FILE.test(file);
+}
+
 // The replacement body with the marker ahead of it, one statement per line at `bodyIndent`.
-function bodyLines(replacementBody, bodyIndent, marker) {
+function bodyLines(replacementBody, bodyIndent, marker, typed = false) {
   const lines = marker ? [...REACH_MARKER_LINES] : [];
   if (replacementBody.trim() !== "" || lines.length === 0) {
+    if (typed && replacementBody.trim() !== "") lines.push("// @ts-ignore");
     lines.push(replacementBody.trim());
   }
   return lines.map(line => `${bodyIndent}${line}`).join("\n");
@@ -205,7 +214,7 @@ function isSecretEnvKey(key) {
 // allowlist. This closes the hole where `--test-env NODE_OPTIONS=--require=/evil.js` (or
 // --loader/--import/--inspect) would ride through the generic secret filter. The check lives
 // at THIS spike boundary so a direct caller (not just autoProve) cannot bypass it.
-const ALLOWED_NODE_OPTION = /^(?:--experimental-sqlite|--no-warnings|--max-old-space-size=\d+)$/;
+const ALLOWED_NODE_OPTION = /^(?:--experimental-sqlite|--experimental-vm-modules|--no-warnings|--max-old-space-size=\d+)$/;
 
 function assertAllowedNodeOptions(value) {
   const flags = String(value).trim().split(/\s+/).filter(Boolean);
@@ -215,7 +224,7 @@ function assertAllowedNodeOptions(value) {
   for (const flag of flags) {
     if (!ALLOWED_NODE_OPTION.test(flag)) {
       throw new Error(
-        `--test-env NODE_OPTIONS only permits --experimental-sqlite, --no-warnings, --max-old-space-size=<n>; rejected: ${redactSecrets(flag)}`
+        `--test-env NODE_OPTIONS only permits --experimental-sqlite, --experimental-vm-modules, --no-warnings, --max-old-space-size=<n>; rejected: ${redactSecrets(flag)}`
       );
     }
   }
@@ -1038,7 +1047,7 @@ function mutateMethod(targetAbs, method, replacementBody, marker = REACH_MARKER_
   const indentMatch = source.slice(0, candidate.index).match(/(^|\n)([ \t]*)[^\n]*$/);
   const indent = indentMatch?.[2] ?? "";
   const bodyIndent = `${indent}  `;
-  const replacement = `{\n${bodyLines(replacementBody, bodyIndent, marker)}\n${indent}}`;
+  const replacement = `{\n${bodyLines(replacementBody, bodyIndent, marker, isTypeScriptFile(shownPath) || isTypeScriptFile(targetAbs))}\n${indent}}`;
   const mutated = `${source.slice(0, openBraceIndex)}${replacement}${source.slice(closeBraceIndex + 1)}`;
   writeFileSync(targetAbs, mutated);
 }
@@ -1172,7 +1181,7 @@ function rawBraceClose(bytes, openIndex) {
 }
 
 // Every check that can be made before a byte is written. Returns the mutated bytes; writes nothing.
-function planBoundMutation(original, binding, replacementBody, marker = REACH_MARKER_ON) {
+function planBoundMutation(original, binding, replacementBody, marker = REACH_MARKER_ON, typed = false) {
   const { statementStart, functionStart, bodyStart, bodyEnd, targets } = binding;
   if (sha256Hex(original) !== binding.fileSha256) {
     throw new BoundRefusal("stale_hash", "the target file is not the file the binding was made from");
@@ -1230,7 +1239,7 @@ function planBoundMutation(original, binding, replacementBody, marker = REACH_MA
     indentEnd += 1;
   }
   const indent = original.subarray(lineStart, indentEnd).toString("latin1");
-  const replacement = Buffer.from(`{\n${bodyLines(replacementBody, `${indent}  `, marker)}\n${indent}}`, "utf8");
+  const replacement = Buffer.from(`{\n${bodyLines(replacementBody, `${indent}  `, marker, typed)}\n${indent}}`, "utf8");
   const mutated = Buffer.concat([original.subarray(0, bodyStart), replacement, original.subarray(bodyEnd)]);
   return { original, mutated, replacementBytes: replacement.length };
 }
@@ -1349,7 +1358,7 @@ function mutateBound(writeAbs, copy, binding, replacementBody, marker = REACH_MA
   ) {
     throw new BoundRefusal("write_outside_copy", "the file to be changed is not inside this run's own temp folder");
   }
-  const plan = planBoundMutation(readFileSync(writeAbs), binding, replacementBody, marker);
+  const plan = planBoundMutation(readFileSync(writeAbs), binding, replacementBody, marker, isTypeScriptFile(writeAbs));
   writeFileSync(writeAbs, plan.mutated);
   return plan;
 }
@@ -2387,7 +2396,7 @@ function writeJestAliasConfig(repoRoot, baseConfigRel, aliases) {
   let base = baseConfigRel;
   let usePackageField = false;
   if (!base) {
-    const configFile = detectRunnerConfig(repoRoot, ["jest.config.js", "jest.config.cjs", "jest.config.json"]);
+    const configFile = detectRunnerConfig(repoRoot, ["jest.config.js", "jest.config.cjs", "jest.config.json", "jest.config.ts", "jest.config.mts", "jest.config.cts", "jest.config.mjs"]);
     if (configFile) {
       base = configFile;
     } else if (existsSync(path.join(repoRoot, "package.json")) && readPackageJson(repoRoot)?.jest) {
@@ -2479,6 +2488,23 @@ function runVitest({ repoRoot, monoRoot, testRel, vitestBin, vitestConfigRel, ti
   };
 }
 
+// Jest runs ES modules only when Node is started with --experimental-vm-modules. A package that needs it says
+// so in its own scripts (`node --experimental-vm-modules …jest`, or the same flag in NODE_OPTIONS beside jest).
+// The proof then starts Jest the same way. No other flag is ever taken from a script.
+const JEST_VM_MODULES_FLAG = "--experimental-vm-modules";
+function jestNodeFlags(repoRoot, testEnv) {
+  if (String(testEnv?.NODE_OPTIONS ?? "").split(/\s+/).includes(JEST_VM_MODULES_FLAG)) {
+    return [];
+  }
+  const scripts = readPackageJson(repoRoot)?.scripts;
+  if (!scripts || typeof scripts !== "object") {
+    return [];
+  }
+  const asksForIt = Object.values(scripts).some(script =>
+    typeof script === "string" && /\bjest\b/.test(script) && script.split(/[\s"'=]+/).includes(JEST_VM_MODULES_FLAG));
+  return asksForIt ? [JEST_VM_MODULES_FLAG] : [];
+}
+
 function runJest({ repoRoot, testRel, jestBin, jestConfigRel, timeoutMs, testEnv, aliases, reachFile }) {
   assertRunnerBin("jest", jestBin);
   const started = performance.now();
@@ -2487,6 +2513,7 @@ function runJest({ repoRoot, testRel, jestBin, jestConfigRel, timeoutMs, testEnv
     ? writeJestAliasConfig(repoRoot, jestConfigRel, aliases)
     : null;
   const jestArgs = [
+    ...jestNodeFlags(repoRoot, testEnv),
     jestBin,
     "--runTestsByPath",
     testRel,
@@ -2875,6 +2902,10 @@ function isAssertionFailure(run, testRel, repoRoot, baselineRun = null) {
 }
 
 function failureSummary(run) {
+  // A run that passed has nothing to explain: a warning it printed is not a failure.
+  if (run.exitCode === 0 && !run.timedOut) {
+    return null;
+  }
   const results = Array.isArray(run.report?.testResults) ? run.report.testResults : [];
   for (const suite of results) {
     if (typeof suite.message === "string" && suite.message.trim()) {
@@ -2984,11 +3015,51 @@ function classify({ baseline, mutant, testRel, repoRoot, reach = null, method = 
       reason: "baseline passed and mutant failed at an assertion"
     };
   }
+  // A test file the compiler refused never ran the fault: say that, in place of the general sentence.
+  if (faultDidNotCompile(mutant)) {
+    return {
+      status: "associated_non_assertion_failure",
+      proven: false,
+      reason: "the fault did not compile under the repository's type check, so no test ran against it"
+    };
+  }
   return {
     status: "associated_non_assertion_failure",
     proven: false,
     reason: "mutant failed, but not with a trusted assertion failure"
   };
+}
+
+// True when every test file in the fault run was refused by the TypeScript compiler (a `TSnnnn` error in the
+// file's own load message) and none ran a test. Read from the report only; it never changes proven or not.
+function faultDidNotCompile(run) {
+  const suites = Array.isArray(run.report?.testResults) ? run.report.testResults : [];
+  return suites.length > 0 && suites.every(suite =>
+    typeof suite.message === "string" && /\berror TS\d+:/.test(suite.message)
+    && !(Array.isArray(suite.assertionResults) && suite.assertionResults.length > 0));
+}
+
+// A copy made without --link-node-modules holds the source and no installed packages. When the original run
+// then fails because a package or the runner's own config cannot be loaded, the way forward is that flag.
+const MISSING_DEPENDENCY_TEXT = /failed to load config|cannot find (?:module|package)|ERR_MODULE_NOT_FOUND|failed to parse the typescript config|failed to resolve import/i;
+function missingDependenciesHint(baseline, linkNodeModules) {
+  if (linkNodeModules || (baseline.exitCode === 0 && !baseline.timedOut)) {
+    return null;
+  }
+  const text = `${failureSummary(baseline) ?? ""}\n${String(baseline.stderr ?? "").slice(0, 4000)}`;
+  return MISSING_DEPENDENCY_TEXT.test(text)
+    ? "the copy this proof ran in has no installed packages; if the repository's packages are already installed, run again with --link-node-modules"
+    : null;
+}
+
+// The nearest folder with a package.json, from `fromDir` up to (never including) `root`. Null when none.
+function nearestPackageDir(fromDir, root) {
+  for (let dir = fromDir; isInsideDir(root, dir) && dir !== root; dir = path.dirname(dir)) {
+    if (existsSync(path.join(dir, "package.json"))) {
+      return dir;
+    }
+  }
+  return null;
 }
 
 // binding === null → today's name search. Otherwise the caller has already checked the binding against
@@ -3005,6 +3076,24 @@ function runProof(args, root, binding) {
   const testEnv = parseTestEnv(args.testEnv);
   const workspaceRoot = detectWorkspaceRoot(root);
   const runner = detectRunner(root, { ...args, workspaceRoot, testAbs });
+  // A workspace often declares its test runner in each package and not at the root. When the given root
+  // names no runner, the proof runs from the nearest package that holds both the test and the target and
+  // does name one, exactly as if it had been started there, and the result says which package that was.
+  if (runner === "unknown" && args.runner === "auto" && !args.packageRootTried) {
+    const packageRoot = nearestPackageDir(path.dirname(testAbs), root);
+    if (packageRoot && isInsideDir(packageRoot, targetAbs)
+      && detectRunner(packageRoot, { ...args, workspaceRoot: detectWorkspaceRoot(packageRoot), testAbs }) !== "unknown") {
+      const output = runProof({
+        ...args,
+        packageRootTried: true,
+        test: testAbs,
+        target: targetAbs,
+        ...(args.vitestConfig ? { vitestConfig: resolveInside(root, args.vitestConfig) } : {}),
+        ...(args.jestConfig ? { jestConfig: resolveInside(root, args.jestConfig) } : {})
+      }, packageRoot, binding);
+      return { ...output, packageRoot: path.relative(root, packageRoot).split(path.sep).join("/") };
+    }
+  }
   const vitestBin = args.vitestBin ? path.resolve(args.vitestBin) : defaultVitestBin(root, workspaceRoot);
   const jestBin = args.jestBin ? path.resolve(args.jestBin) : defaultJestBin(root, workspaceRoot);
   const mochaBin = args.mochaBin ? path.resolve(args.mochaBin) : defaultMochaBin(root, workspaceRoot);
@@ -3037,8 +3126,10 @@ function runProof(args, root, binding) {
     const mutant = runTest({ runner, sourceRoot: root, repoRoot: mutantCopy.repoRoot, monoRoot: mutantCopy.monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases: mutantCopy.aliases, reachFile });
     const reach = marked ? readReach(reachFile, testAbs) : null;
     const verdict = classify({ baseline, mutant, testRel, repoRoot: mutantCopy.repoRoot, reach, method: args.method });
+    const hint = missingDependenciesHint(baseline, args.linkNodeModules);
     return {
       ...verdict,
+      ...(hint ? { hint } : {}),
       ...(buildTimes ? { build: buildTimes } : {}),
       runner,
       replacementMode: args.replacementMode,
@@ -3093,7 +3184,7 @@ function boundAttempt(args, binding, givenRoot) {
       throw new BoundRefusal("invalid_binding", error instanceof Error ? error.message : String(error));
     }
   }
-  const plan = planBoundMutation(readFileSync(targetAbs), binding, replacementBody);
+  const plan = planBoundMutation(readFileSync(targetAbs), binding, replacementBody, REACH_MARKER_ON, isTypeScriptFile(targetAbs));
   if (args.prepare !== undefined) {
     return prepareCopies(args, root, targetAbs, binding, replacementBody);
   }

@@ -206,7 +206,9 @@ Usage:
     # also returns top_risk_gaps: unproven code symbols ranked by OrangePro Risk Score (P × I × D)
   opro record --target-symbol sym:file#Symbol [--test path] [--agent-pass true|false] [--evidence-ids id1,id2] [--provider openai] [--model gpt-5.3-codex] [--prompt-version v1] [--json]
     # record writes static reprove diagnostics only; public Proven requires \`opro prove\`
-  opro prove --target-symbol sym:file#Symbol --test path --replacement 'return ...;' [--target-file path] [--method name] [--replacement-mode return-json|promise-json] [--runner auto|vitest|jest|mocha|node:test|pytest] [--link-node-modules] [--target-record file.json] [--preview] [--json]
+  opro prove --target-symbol sym:file#Symbol --test path (--replacement 'return ...;' | --fault-edit file.json) [--target-file path] [--method name] [--replacement-mode return-json|promise-json] [--runner auto|vitest|jest|mocha|node:test|pytest] [--jest-config path] [--vitest-config path] [--test-env KEY=value] [--link-node-modules] [--target-record file.json] [--preview] [--json]
+    # --fault-edit (JS/TS): one exact edit inside the function, in the format probe-fault takes; --preview prints the function's "location" for it
+    # --link-node-modules: use the repository's installed packages in the proof's copies (needed when the copy cannot load its packages)
     # runs the dynamic targeted-proof oracle and writes a metadata-only ledger certificate only when baseline-green → mutant assertion-fail closes
     # --target-record: a changed-target record, rebuilt from the file, git and the graph and refused on any difference
     # --preview: for a JS/TS function (always changed by its exact position), print the diff only (no test run, no ledger record; --test not needed)
@@ -1221,7 +1223,22 @@ async function main(): Promise<number> {
       }
       const targetRecord = readTargetRecordFlag(cwd, flags["target-record"]);
       const recordSymbol: unknown = (targetRecord as { identity?: { symbol_id?: unknown } } | undefined)?.identity?.symbol_id;
+      // The fault as one exact edit inside the function, in place of a whole-body replacement.
+      let proveEdit: FaultEditInput | undefined;
+      if (typeof flags["fault-edit"] === "string" && flags["fault-edit"].trim() !== "") {
+        if (typeof flags.replacement === "string" && flags.replacement.trim() !== "") throw new Error("prove takes --replacement or --fault-edit, not both");
+        let editJson: unknown;
+        try {
+          editJson = JSON.parse(readFileSync(resolve(cwd, flags["fault-edit"]), "utf8"));
+        } catch (e) {
+          throw new Error(`--fault-edit ${flags["fault-edit"]} could not be read as JSON: ${e instanceof Error ? e.message : String(e)}`);
+        }
+        const checkedEdit = checkFaultEditInput(editJson);
+        if (!checkedEdit.ok) throw new Error(`--fault-edit: ${checkedEdit.message}`);
+        proveEdit = checkedEdit.input;
+      }
       const proveOpts: Omit<DynamicProofOptions, "preview"> = {
+        ...(proveEdit ? { fault_edit: proveEdit } : {}),
         target_symbol:
           typeof flags["target-symbol"] === "string"
             ? flags["target-symbol"]
@@ -1234,7 +1251,7 @@ async function main(): Promise<number> {
         test_run: typeof flags["test-run"] === "string" ? flags["test-run"] : undefined,
         target_path: typeof flags["target-file"] === "string" ? flags["target-file"] : undefined,
         method: typeof flags.method === "string" ? flags.method : undefined,
-        replacement: typeof flags.replacement === "string" ? flags.replacement : "",
+        replacement: proveEdit ? undefined : typeof flags.replacement === "string" ? flags.replacement : "",
         replacement_mode: replacementMode,
         runner: proofRunner,
         timeout_ms: numericFlag(flags["timeout-ms"]),
