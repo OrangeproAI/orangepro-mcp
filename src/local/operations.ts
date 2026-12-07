@@ -145,6 +145,7 @@ import {
 } from "./contracts/targetRecord.js";
 import { locationArgs, locationEditArgs, locationOf, type SourceLocation } from "./contracts/location.js";
 import { editForTarget, planEdit, type FaultEditInput } from "./contracts/faultRecord.js";
+import { reachesInFile, statementStartFor } from "./analyze/memberSites.js";
 import { verifyTargetRecord } from "./changedTargets.js";
 import { applyAiLinks, generateAiLinks, summarizeAiLinks, type AiLinkedSummary, type AiLinksResult } from "./aiGraph/links.js";
 import { applyAiFlows, generateAiFlows, isValidStoredCandidateFlowMeta, revalidateCandidateFlowMeta, type AiFlowsResult } from "./flows/llmFlowDiscovery.js";
@@ -277,6 +278,13 @@ export interface DynamicProofOptions {
    * takes. Given in place of `replacement`: the function keeps its own code apart from that edit.
    */
   fault_edit?: FaultEditInput;
+  /**
+   * TS/JS, with `fault_edit` (or `preview`): a private method, getter, setter or constructor of the target's
+   * class, or a function of the same file that is not exported, as the place of the edit. Written `#name`,
+   * `name` or `Class.name`. Never a target of its own: the proof is asked for `target_symbol`, and is
+   * recorded for it only when it reaches the member in the file and the test ran it.
+   */
+  member?: string;
   replacement_mode?: DynamicProofReplacementMode;
   runner?: DynamicProofTestRunner;
   /** Python-only custom no-shell command; explicit runner wins when provided. */
@@ -354,6 +362,9 @@ export class ProofRefusalError extends Error {
 export interface DynamicProofPreview {
   /** The function's own position: what an edit file for `--fault-edit` must repeat as its `location`. */
   location?: SourceLocation;
+  /** With `--member`: the member the position belongs to, and whether the target reaches it inside the file. */
+  member?: string;
+  reaches?: boolean;
   preview: true;
   target_symbol: string;
   /** Workspace-relative target file. */
@@ -406,6 +417,19 @@ export interface DynamicProofOracleSummary {
     runner_fallback?: string[];
   };
   mutation?: { sentinel?: string; source?: string };
+}
+
+/**
+ * A proof run whose edit lay in a private member and that is not recorded for the public function: the
+ * function does not reach the member inside the file, the test did not run the function, or the fault
+ * was not caught. The verdict is returned as it is; nothing is written to the ledger.
+ */
+export interface DynamicProofUncredited {
+  credited: false;
+  credit_reason: string;
+  target_symbol: string;
+  member: string;
+  oracle: DynamicProofOracleSummary & { reached?: Record<string, string> };
 }
 
 export interface DynamicProofResult {
@@ -2095,12 +2119,13 @@ export function proofPreflight(root: string, opts: DynamicProofOptions, graph: L
 }
 
 export function opDynamicProof(root: string, opts: DynamicProofOptions & { preview: true }, deps?: OperationDeps): DynamicProofPreview;
+export function opDynamicProof(root: string, opts: DynamicProofOptions & { preview?: false; member: string }, deps?: OperationDeps): DynamicProofResult | DynamicProofUncredited;
 export function opDynamicProof(root: string, opts: DynamicProofOptions & { preview?: false }, deps?: OperationDeps): DynamicProofResult;
 export function opDynamicProof(
   root: string,
   opts: DynamicProofOptions,
   deps: OperationDeps = defaultDeps()
-): DynamicProofResult | DynamicProofPreview {
+): DynamicProofResult | DynamicProofPreview | DynamicProofUncredited {
   const paths = workspacePaths(root);
   const graph = loadGraph(paths.graphPath);
   const targetInput = opts.target_symbol ?? opts.target_id;
@@ -2121,6 +2146,8 @@ export function opDynamicProof(
   // the cert, appendLedgerRecord, the return summary) is language-agnostic and unchanged.
   let oracle: DynamicProofOracleSummary;
   let mutationRoute: "bound" | "position" | undefined;
+  // Set when an exact edit lies in a private member and not in the target itself.
+  let memberVia: { name: string; reaches: boolean } | null = null;
   let proofModuleRoot: string | undefined;
   let testRel: string;
   let replacementMode: string;
@@ -2269,24 +2296,75 @@ export function opDynamicProof(
     if (!bound) throw new Error(`prove: ${target} reached the proof runner without an exact position.`);
     if (!opts.preview && !opts.test_path) throw new Error("prove requires --test <path>.");
     if (opts.fault_edit && opts.replacement) throw new Error("prove takes --replacement or --fault-edit, not both.");
+    const targetName = symbolTarget.memberQualifier ? `${symbolTarget.memberQualifier}.${method}` : method;
+    // A private member as the place of the edit. It is described from the file as any function is, and
+    // whether the target reaches it inside this file is read from the file too. Nothing is run for either.
+    let memberPlan: { name: string; target: TargetDescription; location: SourceLocation; reaches: boolean } | null = null;
+    if (opts.member) {
+      if (!opts.fault_edit && !opts.preview) throw new Error("prove --member needs --fault-edit: a private member is only the place of an exact edit.");
+      const memberBytes = readFileSync(targetAbs);
+      const memberName = opts.member.includes(".") || !symbolTarget.memberQualifier ? opts.member : `${symbolTarget.memberQualifier}.${opts.member}`;
+      const described = describeTarget(memberBytes, memberName, { helpers: true, members: true });
+      if (!described.ok) throw new ProofRefusalError("symbol_not_found", `${memberName} is not a function the parser finds in ${targetRel}.`);
+      const located = locationOf(targetRel, described.target);
+      if (!located.ok) throw new ProofRefusalError("unsupported_shape", located.reason);
+      memberPlan = {
+        name: memberName,
+        target: described.target,
+        location: located.location,
+        reaches: memberName === targetName || reachesInFile(memberBytes.toString("utf8"), targetName, memberName)
+      };
+      if (memberName !== targetName) memberVia = { name: memberName, reaches: memberPlan.reaches };
+    }
+    if (opts.member && opts.preview && !opts.fault_edit && memberPlan) {
+      // The member's own position, to write an edit file from. Nothing is copied, changed or run.
+      return {
+        preview: true,
+        target_symbol: target,
+        target: targetRel,
+        mutation_route: memberPlan.location.route,
+        location: memberPlan.location,
+        member: memberPlan.name,
+        reaches: memberPlan.reaches,
+        diff: "",
+        file_sha256: bound.target.file_sha256,
+        mutated_sha256: bound.target.file_sha256,
+        changed_bytes: { start: memberPlan.location.body.start, end: memberPlan.location.body.start },
+        checkout_unchanged: true
+      };
+    }
     if (!opts.fault_edit && opts.replacement === undefined) throw new Error("prove requires --replacement <sentinel>.");
+    const editBase = memberPlan ?? { name: targetName, target: bound.target, location: bound.location };
     // An exact edit is checked here, before anything runs: it must name this function's own position, lie
     // inside its body, change something, and leave a file that still parses.
     let editPlan: { args: string[]; site: { start: number; end: number }; diff: string; mutatedSha256: string } | null = null;
     if (opts.fault_edit) {
-      const own = editForTarget(opts.fault_edit, bound.location);
+      const own = editForTarget(opts.fault_edit, editBase.location);
       if (!own.ok) throw new ProofRefusalError("edit_mismatch", own.message);
-      const planned = planEdit(readFileSync(targetAbs), bound.target, targetRel, own.edit);
+      const planned = planEdit(readFileSync(targetAbs), editBase.target, targetRel, own.edit);
       if (!planned.ok) throw new ProofRefusalError(planned.refused === "not_parsable" ? "edit_mismatch" : planned.refused, planned.message);
       if (!planned.plan.parses) throw new ProofRefusalError("edit_mismatch", "the file does not parse with this edit applied, so it is not a fault a test could be judged against.");
+      // Run marks: the edited statement (so a fault the test passes on reads "ran but missed" or "not
+      // exercised"), and the target when the edit lies in another function (so the proof is recorded for the
+      // target only if the test ran it). The first goes right before the statement that holds the edit; when
+      // that statement is not directly in a block, it goes at the top of the edited function, which then
+      // says only that the function ran. A constructor takes no mark: nothing may come before its `super()`.
+      const editedStatement = statementStartFor(readFileSync(targetAbs), planned.plan.site.bytes.start, planned.plan.site.bytes.end);
+      const editedMark = editedStatement !== null && editedStatement > editBase.location.body.start
+        ? `edited@${editedStatement}:before`
+        : `edited@${editBase.location.body.start}`;
+      const marks = [
+        ...(editBase.name.endsWith(".constructor") ? [] : ["--bound-edit-mark", editedMark]),
+        ...(memberVia ? ["--bound-edit-mark", `target@${bound.location.body.start}`] : [])
+      ];
       editPlan = {
-        args: locationEditArgs({
+        args: [...locationEditArgs({
           start: planned.plan.site.bytes.start,
           end: planned.plan.site.bytes.end,
           original_sha256: planned.plan.original_site_sha256,
           replacement: planned.plan.replacement_text,
           planned_sha256: planned.plan.mutated_file_sha256
-        }),
+        }), ...marks],
         site: planned.plan.site.bytes,
         diff: planned.plan.diff,
         mutatedSha256: planned.plan.mutated_file_sha256
@@ -2364,7 +2442,7 @@ export function opDynamicProof(
       "--target",
       targetRel,
       "--method",
-      method,
+      memberPlan ? memberPlan.location.name : method,
       ...(editPlan ? [] : ["--replacement", opts.replacement ?? "", "--replacement-mode", replacementMode]),
       "--runner",
       runner,
@@ -2385,13 +2463,48 @@ export function opDynamicProof(
 
     const scriptPath = dynamicProofSpikePath();
     const startedAt = Date.now();
-    args.push(...bound.args, ...(editPlan ? editPlan.args : []));
+    args.push(...(memberPlan ? locationArgs(memberPlan.location) : bound.args), ...(editPlan ? editPlan.args : []));
     const boundRun = runBoundSpike(deps.dynamicProofRunner ?? defaultDynamicProofRunner, args, sourceRoot, targetAbs, targetRel, bound.target.file_sha256, editPlan ? editPlan.site : bound.body);
     oracle = boundRun.oracle;
     oracle.diagnostics = runnerProcessDiagnostics(boundRun.run, args, sourceRoot, scriptPath, startedAt, oracle);
     mutationRoute = bound.location.route;
   }
   oracle = withReachOutcome(withTimeoutOutcome(oracle));
+  if (memberVia) {
+    // The edit lay in a private member. The proof is recorded for the public function only when that
+    // function reaches the member in the file, the test ran the function, and the fault was caught.
+    const reached = (oracle as { reached?: Record<string, string> }).reached;
+    const caught = dynamicProofSucceeded(oracle);
+    const reason = !caught
+      ? `not recorded for ${target}: the fault in ${memberVia.name} was not caught at an assertion`
+      : !memberVia.reaches
+        ? `not credited: ${target.split("#").pop()} does not reach ${memberVia.name} inside this file`
+        : reached?.target !== "ran"
+          ? `not credited: the test did not run ${target.split("#").pop()} (${reached?.target === "never_ran" ? "it never ran" : "it could not be checked"})`
+          : null;
+    if (reason) {
+      return {
+        credited: false,
+        credit_reason: reason,
+        target_symbol: target,
+        member: memberVia.name,
+        oracle: {
+          status: oracle.status,
+          proven: oracle.proven,
+          reason: oracle.reason,
+          ...(oracle.reach ? { reach: oracle.reach } : {}),
+          ...(reached ? { reached } : {}),
+          runner: oracle.runner,
+          replacementMode,
+          test: oracle.test,
+          target: oracle.target,
+          method: oracle.method,
+          baseline: oracle.baseline ? { exitCode: oracle.baseline.exitCode, timedOut: oracle.baseline.timedOut, failureSummary: oracle.baseline.failureSummary ?? null } : undefined,
+          mutant: oracle.mutant ? { exitCode: oracle.mutant.exitCode, timedOut: oracle.mutant.timedOut, assertionFailure: oracle.mutant.assertionFailure } : undefined
+        }
+      };
+    }
+  }
   const closed = dynamicProofSucceeded(oracle);
   const baselineGreen = oracle.baseline?.exitCode === 0 && oracle.baseline?.timedOut !== true;
   const mutantFailedAssertion = oracle.mutant?.assertionFailure === true && oracle.mutant?.timedOut !== true;
@@ -2406,6 +2519,8 @@ export function opDynamicProof(
     target_not_mocked: closed,
     // An exact edit is recorded as what it was (with the hash of the file it made), never as a whole-body return.
     sentinel: replacementMode.startsWith("fault-edit:") ? replacementMode : (oracle.mutation?.sentinel ?? oracle.replacementMode ?? replacementMode),
+    // The private member the edit lay in, when the proof came through one.
+    ...(memberVia ? { sentinel_source: `via:${memberVia.name}` } : {}),
     ...(oracle.mutation?.source ? { sentinel_source: oracle.mutation.source } : {}),
     runner: oracle.runner ?? runner,
     test_path: oracle.test ?? testRel,

@@ -180,6 +180,11 @@ function parseArgs(argv) {
       i += 1;
       continue;
     }
+    if (key === "boundEditMark") {
+      (args.boundEditMark ??= []).push(value);
+      i += 1;
+      continue;
+    }
     args[key] = value;
     i += 1;
   }
@@ -1160,8 +1165,97 @@ function parseBinding(args) {
       throw new BoundRefusal("invalid_binding", "an exact edit needs --bound-edit-start, --bound-edit-end (non-negative integers), --bound-edit-expect-sha256 (lowercase hex) and --bound-edit-replacement");
     }
     binding.edit = edit;
+    // Run marks for an exact edit: `<name>@<byte of the opening brace of a function body>`. `edited` is the
+    // function the edit lies in; `target` is the public function the proof is asked for. Each records that
+    // its function ran during the faulty run; neither changes what the function does.
+    const marks = [];
+    for (const raw of args.boundEditMark ?? []) {
+      // `@<byte>`: the opening brace of a function body (the mark goes first in the body).
+      // `@<byte>:before`: the first byte of a statement in a block (the mark goes right before it), so the
+      // mark says the test reached the edited statement itself, not only the function around it.
+      const match = /^(edited|target)@(0|[1-9]\d*)(:before)?$/.exec(String(raw));
+      if (!match || marks.some(mark => mark.name === match[1])) {
+        throw new BoundRefusal("invalid_binding", "--bound-edit-mark must be edited@<byte>[:before] or target@<byte>, each at most once");
+      }
+      marks.push({ name: match[1], offset: Number(match[2]), before: match[3] !== undefined });
+    }
+    if (marks.length > 0) binding.editMarks = marks;
+  } else if ((args.boundEditMark ?? []).length > 0) {
+    throw new BoundRefusal("invalid_binding", "--bound-edit-mark belongs to an exact edit");
   }
   return binding;
+}
+
+// The line a run mark writes, and the statement that writes it, placed first in a function's body.
+function editMarkRecord(name) {
+  return `${REACH_RECORD}:${name}`;
+}
+function editMarkLines(name, indent) {
+  return [
+    `${indent}// @ts-ignore`,
+    `${indent}try { process.getBuiltinModule("node:fs").appendFileSync(process.env.${REACH_ENV}, "${editMarkRecord(name)}\\n"); } catch (oproReachError) {}`
+  ].join("\n");
+}
+
+// The edited file with its run marks written in. The edit itself was planned and checked without them
+// (the planned hash is the hash of the edit alone); a mark is added only at a byte that is an opening
+// brace in the original file and still is one after the edit, and never inside the edited bytes.
+function withEditMarks(plan, binding) {
+  if (!binding.editMarks || !REACH_MARKER_ON) {
+    return plan;
+  }
+  const { start, end } = binding.edit;
+  const delta = plan.mutated.length - plan.original.length;
+  let written = plan.mutated;
+  for (const mark of [...binding.editMarks].sort((a, b) => b.offset - a.offset)) {
+    // A mark before a statement may sit exactly where the edit begins (the edit is the statement's first bytes).
+    const atEditStart = mark.before && mark.offset === start;
+    if (mark.offset >= start && mark.offset < end && !atEditStart) {
+      throw new BoundRefusal("invalid_binding", "a run mark lies inside the edited bytes");
+    }
+    const at = mark.offset < start || atEditStart ? mark.offset : mark.offset + delta;
+    const lineStart = at === 0 ? 0 : written.lastIndexOf(0x0a, at - 1) + 1;
+    let indentEnd = lineStart;
+    while (indentEnd < at && (written[indentEnd] === 0x20 || written[indentEnd] === 0x09)) {
+      indentEnd += 1;
+    }
+    const lineIndent = written.subarray(lineStart, indentEnd).toString("latin1");
+    if (mark.before) {
+      // Right before a statement that begins after the body's opening brace and at or before the edit.
+      if (!(mark.offset > binding.bodyStart && mark.offset <= start)) {
+        throw new BoundRefusal("invalid_binding", "a run mark before a statement must lie inside the body, at or before the edit");
+      }
+      written = Buffer.concat([written.subarray(0, at), Buffer.from(`${editMarkLines(mark.name, "").replace("\n", `\n${lineIndent}`)}\n${lineIndent}`, "utf8"), written.subarray(at)]);
+      continue;
+    }
+    if (plan.original[mark.offset] !== 0x7b || written[at] !== 0x7b) {
+      throw new BoundRefusal("invalid_binding", "a run mark is not at the opening brace of a function body");
+    }
+    const indent = `${lineIndent}  `;
+    written = Buffer.concat([written.subarray(0, at + 1), Buffer.from(`\n${editMarkLines(mark.name, indent)}`, "utf8"), written.subarray(at + 1)]);
+  }
+  return { ...plan, written, marks: binding.editMarks.map(mark => mark.name) };
+}
+
+// Which marked functions ran during the faulty run: "ran", "never_ran" or "unknown" for each mark.
+function readEditMarks(reachFile, testAbs, binding) {
+  const out = {};
+  for (const mark of binding?.editMarks ?? []) {
+    out[mark.name] = "unknown";
+  }
+  if (!reachFile || !binding?.editMarks) {
+    return out;
+  }
+  try {
+    const lines = readFileSync(reachFile, "utf8").split("\n");
+    const hidden = testCanHideReach(testAbs);
+    for (const mark of binding.editMarks) {
+      out[mark.name] = lines.includes(editMarkRecord(mark.name)) ? "ran" : hidden ? "unknown" : "never_ran";
+    }
+  } catch {
+    // unknown, as set
+  }
+  return out;
 }
 
 // The plain count the name search uses, on bytes: it knows nothing of strings, regexes, templates or comments.
@@ -1203,17 +1297,37 @@ function planBoundMutation(original, binding, replacementBody, marker = REACH_MA
   // byte and the body's opening brace there is no brace outside parentheses. A body span that is a later
   // function's body, a block nested in this one, or a block inside a comment further down fails here.
   // (So does a return type or a type parameter written with braces: raw bytes cannot tell it from a body.)
+  // One exception: a return type. After the parameter list closes, a `:` starts the declared return type,
+  // and braces inside it (an object type) are accepted when they are balanced before the body begins.
+  // The body is still confirmed below by its own opening brace and the raw brace count from it.
   let parenDepth = 0;
+  let paramsClosed = false;
+  let inReturnType = false;
+  let typeBraces = 0;
   for (let i = functionStart; i < bodyStart; i += 1) {
+    if (paramsClosed && !inReturnType && !ASCII_WHITESPACE_BYTES.has(original[i])) {
+      inReturnType = original[i] === 0x3a;
+      paramsClosed = false;
+    }
     if (original[i] === 0x28) {
       parenDepth += 1;
     } else if (original[i] === 0x29) {
       parenDepth -= 1;
+      if (parenDepth === 0 && !inReturnType) paramsClosed = true;
+    } else if (inReturnType && parenDepth <= 0 && original[i] === 0x7b) {
+      typeBraces += 1;
+    } else if (inReturnType && parenDepth <= 0 && original[i] === 0x7d && typeBraces > 0) {
+      typeBraces -= 1;
     } else if ((original[i] === 0x7b || original[i] === 0x7d) && parenDepth <= 0) {
       throw position
         ? new BoundRefusal("brace_in_signature", "a brace comes before the body, outside the parameters (a return type or type parameter written with braces); raw bytes cannot tell it from the body, so the function is not changed")
         : new BoundRefusal("brace_scan_mismatch", "the recorded body is not the first block after the function's parameters");
     }
+  }
+  if (typeBraces !== 0) {
+    throw position
+      ? new BoundRefusal("brace_in_signature", "the braces of the return type are not balanced before the body, so the body cannot be told from the type on raw bytes and the function is not changed")
+      : new BoundRefusal("brace_scan_mismatch", "the recorded body is not the first block after the function's parameters");
   }
   // The raw brace count must land on the recorded end of the body, and the name search's own scan of the
   // same text must agree. One unbalanced brace inside a string, a regex, a template or a comment moves
@@ -1358,8 +1472,8 @@ function mutateBound(writeAbs, copy, binding, replacementBody, marker = REACH_MA
   ) {
     throw new BoundRefusal("write_outside_copy", "the file to be changed is not inside this run's own temp folder");
   }
-  const plan = planBoundMutation(readFileSync(writeAbs), binding, replacementBody, marker, isTypeScriptFile(writeAbs));
-  writeFileSync(writeAbs, plan.mutated);
+  const plan = withEditMarks(planBoundMutation(readFileSync(writeAbs), binding, replacementBody, marker, isTypeScriptFile(writeAbs)), binding.edit ? binding : {});
+  writeFileSync(writeAbs, plan.written ?? plan.mutated);
   return plan;
 }
 
@@ -3122,13 +3236,17 @@ function runProof(args, root, binding) {
     }
     if (buildArgv) buildTimes.mutant_ms = runBuildInCopy(buildArgv, mutantCopy.repoRoot, buildTimeoutMs, "faulty");
     // The reach file lives beside the copy, never inside the repository the test sees.
-    const reachFile = marked ? createReachFile(mutantCopy.tmpRoot) : null;
+    const editMarked = Boolean(binding?.edit && binding.editMarks && REACH_MARKER_ON);
+    const reachFile = marked || editMarked ? createReachFile(mutantCopy.tmpRoot) : null;
     const mutant = runTest({ runner, sourceRoot: root, repoRoot: mutantCopy.repoRoot, monoRoot: mutantCopy.monoRoot, testRel, vitestBin, jestBin, mochaBin, vitestConfigRel, jestConfigRel, timeoutMs, testEnv, aliases: mutantCopy.aliases, reachFile });
-    const reach = marked ? readReach(reachFile, testAbs) : null;
+    // For an exact edit the marks say which functions ran; the edited function's own mark is its reach.
+    const reached = editMarked ? readEditMarks(reachFile, testAbs, binding) : null;
+    const reach = marked ? readReach(reachFile, testAbs) : (reached?.edited ?? null);
     const verdict = classify({ baseline, mutant, testRel, repoRoot: mutantCopy.repoRoot, reach, method: args.method });
     const hint = missingDependenciesHint(baseline, args.linkNodeModules);
     return {
       ...verdict,
+      ...(reached ? { reached } : {}),
       ...(hint ? { hint } : {}),
       ...(buildTimes ? { build: buildTimes } : {}),
       runner,

@@ -564,6 +564,26 @@ never ran the function and no build was named, `opro prove` prints a hint saying
   something, and leave a file that parses. The ledger records it as `fault-edit:<hash of the edited
   file>`. An exact edit carries no run marker, so a test that passes on it reads "reach unknown".
   CLI only.
+- **An edit inside a private member.** A class's private methods (`#name`, `private`, `protected`),
+  getters, setters and constructor, and a file's functions that are not exported, are not behaviors
+  of their own: they are never counted, ranked or proven by themselves. `--member <name>` (with
+  `--fault-edit`, or with `--preview --json` to print the member's `location`) makes one the place of
+  the edit, with the public function still given as `--target-symbol`. The proof is recorded for the
+  public function only when all three hold: the function reaches the member inside the same file
+  (read from the file: a call or a read of `this.#name`, `this.name` or a bare name, followed through
+  other functions of the file; nothing in another file is followed); the selected test ran the
+  function during the faulty run; and the test failed at its own assertion. The record then names
+  the member (`sentinel_source: via:Class.#name`). Otherwise the verdict is returned with
+  `credited: false` and the reason, and nothing is written to the ledger.
+- **Whether the test reached the edit.** An exact edit now carries a run mark right before the
+  statement that holds it (at the top of the edited function when that statement is not directly in
+  a block), and one at the top of the target when the edit lies in a member. A fault the test passes
+  on reads "ran but missed" when the test reached the edited statement, and "not exercised" when it
+  did not, even if it ran the function around it. The marks are not part of the planned edit: its
+  hash is the hash of the edit alone. A constructor takes no mark.
+- **A return type written with braces** (`function f(x): { a: number } {`) is accepted: a `:` after
+  the parameter list starts the return type, and its braces must be balanced before the body.
+  Braces in a type parameter are still refused (`brace_in_signature`).
 - **Jest's module flag.** When the package's own script starts Jest with
   `--experimental-vm-modules` (as a Node argument or in `NODE_OPTIONS`), the proof starts Jest the
   same way. `--test-env NODE_OPTIONS=--experimental-vm-modules` gives it by hand. No other flag is
