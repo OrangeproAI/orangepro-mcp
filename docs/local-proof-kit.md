@@ -747,6 +747,51 @@ and the other does not. The graph-grounded run can cite real symbols, nearby tes
 imports, and evidence strength, so it is less likely to invent modules and easier for a
 developer to verify.
 
+## System-level proof across repositories (experimental, CLI only)
+
+`opro system-probe` asks one question about a system made of several repositories: if one function in one service breaks, do the system's own tests notice? It puts one fault in that function, deploys the whole system, runs the system tests against it, and reports one of four outcomes:
+
+- **caught**: a system test that passed on the original, twice, fails at its own assertion on the fault;
+- **ran but missed**: the function ran during the tests with the fault in it, and every test still passed;
+- **not exercised**: the function never ran during the tests;
+- **can't tell**: anything else (the system did not come up, a test failed for another reason, the two original runs disagree, or whether the function ran could not be read).
+
+The claim is about the named system tests on one pinned revision. It is not a claim that the system is safe.
+
+What it needs:
+
+- one git checkout per repository, each at the commit the profile names: the service's repository, and the repository that holds the system tests and the compose files that deploy the system;
+- a **system profile** (`orangepro.system_profile.v1`): the repositories and commits, the compose files, every service's image pinned by digest, the service the fault goes into, and how the tests run and where they write JUnit results. A profile holds no host path and no secret, and an unknown field is refused;
+- Docker on the machine.
+
+The profile's `outer.command` starts the inner daemon. Give the inner daemon its own address range there (for example `dockerd --host=unix:///var/run/docker.sock --bip=10.201.0.1/24 --default-address-pool base=10.202.0.0/16,size=24`): if it takes the range your own Docker network uses, the outer container loses its network in the fetch phase.
+
+```bash
+opro system-probe --profile system-profile.json \
+  --repos svc-pay=../svc-pay,system-tests=../system-tests \
+  --file charge.js --function charge --fault-edit fault.json
+```
+
+`fault.json` is `{ "original_text": "...", "replacement_text": "..." }`: a small edit inside the function, refused if that text is not there exactly once (give `"start"`, a byte offset, when it is there more than once). `--fault <operator>@<byte>` takes one of the built-in operators.
+
+How a run goes: the original is deployed and tested twice, then the fault once. For each, the target service runs its published image with the one changed file replaced (`layer_over_published`), or an image built from its repository by its own Dockerfile (`built_from_repository`); every other service runs its pinned image. A marker added to the function says whether it ran. Before the tests, the running container is checked to hold the image and the file that run made. Each run deploys from its own copy of the deploy repository on the outer container's disk. A service that is still not healthy after a minute has its files read once and, half a minute later, is restarted once if it is still not healthy (a service with a small memory cap can starve on a cold file cache); the run records it, and it is the same rule for the original and the fault.
+
+How the deployment is isolated:
+
+- The whole system runs inside **one outer container that has its own Docker daemon**. Your machine's Docker daemon only ever sees that one container.
+- The outer container mounts **one folder, the run folder** (inputs are copied into it first), and one Docker volume that keeps the inner daemon's images between runs. It never mounts your Docker socket, your home folder or anything else. OrangePro refuses to start it otherwise, and reads the mount list back from Docker before anything is deployed.
+- **No network while the system or its tests run.** Images are pulled (by digest) and pinned dependency installs happen only in a separate fetch phase with nothing deployed, and only when you pass `--allow-pull`. Without it, a missing image is a refusal.
+- The outer container is privileged, because a Docker daemon inside a container needs that. The points above are what limit it.
+
+Each run writes `.orangepro/system-runs/<run-id>/`: `verdict.json`, `system-run.json` (every stage, the three runs, the isolation checks), `summary.md`, `static-links.json`, `diagnostic-fault.patch`, per-stage logs and a manifest of checksums.
+
+Limits:
+
+- JavaScript and TypeScript target functions only. Test results are read from JUnit XML written by Cypress or pytest.
+- Static links between repositories follow JavaScript HTTP requests in the tests to file-system API routes (`pages/api`, `app/**/route`) only. Other calls, such as gRPC, are not followed; the run itself shows whether the tests reach the function.
+- Test results come from the test container's own reporter, without the signed channel `probe-fault` uses.
+- Only a failure at an assertion counts as caught. A test that fails by a time-out on a command, or in a hook, is "can't tell".
+
 ## What's deferred (hosted/premium or later phases)
 
 Hosted upload/promotion, Docker, watch mode, PDF/DOCX, Jira/Confluence/TestRail/OpenAPI
