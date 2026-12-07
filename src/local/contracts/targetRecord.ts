@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { listFunctionSites, type FunctionSite } from "../analyze/symbols.js";
+import { listMemberSites } from "../analyze/memberSites.js";
 import type { SeenBy, ShapeForm } from "../analyze/exportShapes.js";
 
 // The changed-target record: what `opro changed-targets` hands to a proof run.
@@ -189,7 +190,7 @@ const LINE_RULE_MISMATCH_RE = new RegExp(`\\r(?!\\n)|[${String.fromCharCode(0x20
  * Re-derive one symbol's definition from the file's raw bytes. Never reads the
  * graph: the caller compares what comes back with whatever it was told.
  */
-export function describeTarget(fileBytes: Buffer, symbolName: string, opts: { helpers?: boolean } = {}): DescribeResult {
+export function describeTarget(fileBytes: Buffer, symbolName: string, opts: { helpers?: boolean; members?: boolean } = {}): DescribeResult {
   const text = fileBytes.toString("utf8");
   if (!Buffer.from(text, "utf8").equals(fileBytes)) return { ok: false, refused: "not_utf8" };
   // git counts a line at every line feed; the TypeScript scanner also breaks at a
@@ -197,7 +198,10 @@ export function describeTarget(fileBytes: Buffer, symbolName: string, opts: { he
   // would get two different line numbers for the same byte.
   if (LINE_RULE_MISMATCH_RE.test(text)) return { ok: false, refused: "line_rule_mismatch" };
   // `helpers`: only to describe the helper a change came through. A helper is never a target itself.
-  const site = listFunctionSites(text, opts).sites.find((candidate) => candidate.name === symbolName);
+  // `members`: class members that are not behaviors of their own (private methods, getters, setters, the
+  // constructor), described only as the place of an exact edit. A symbol the extractor lists always wins.
+  const site = listFunctionSites(text, { helpers: opts.helpers }).sites.find((candidate) => candidate.name === symbolName)
+    ?? (opts.members ? listMemberSites(text).find((candidate) => candidate.name === symbolName) : undefined);
   if (!site) return { ok: false, refused: "symbol_not_found" };
   if (!site.fn) return { ok: false, refused: "not_a_function" };
   // UTF-16 offset → byte offset, and → git line, in one pass over the sorted cut points.

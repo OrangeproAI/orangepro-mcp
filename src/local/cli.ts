@@ -34,7 +34,7 @@ import {
   writeCompareReport
 } from "./operations.js";
 import type { GenerateComparison } from "./operations.js";
-import { ProofRefusalError, type DynamicProofOptions, type ProveLoopOptions } from "./operations.js";
+import { ProofRefusalError, type DynamicProofOptions, type DynamicProofPreview, type DynamicProofResult, type DynamicProofUncredited, type ProveLoopOptions } from "./operations.js";
 import type { TargetRecord } from "./contracts/targetRecord.js";
 import { dominantBlockReason } from "./viz/behaviorReportData.js";
 import { coverageRevealLine } from "./viz/coverageReveal.js";
@@ -214,8 +214,10 @@ Usage:
     # also returns top_risk_gaps: unproven code symbols ranked by OrangePro Risk Score (P × I × D)
   opro record --target-symbol sym:file#Symbol [--test path] [--agent-pass true|false] [--evidence-ids id1,id2] [--provider openai] [--model gpt-5.3-codex] [--prompt-version v1] [--json]
     # record writes static reprove diagnostics only; public Proven requires \`opro prove\`
-  opro prove --target-symbol sym:file#Symbol --test path (--replacement 'return ...;' | --fault-edit file.json) [--target-file path] [--method name] [--replacement-mode return-json|promise-json] [--runner auto|vitest|jest|mocha|node:test|pytest] [--jest-config path] [--vitest-config path] [--test-env KEY=value] [--link-node-modules] [--target-record file.json] [--preview] [--json]
+  opro prove --target-symbol sym:file#Symbol --test path (--replacement 'return ...;' | --fault-edit file.json [--member name]) [--target-file path] [--method name] [--replacement-mode return-json|promise-json] [--runner auto|vitest|jest|mocha|node:test|pytest] [--jest-config path] [--vitest-config path] [--test-env KEY=value] [--link-node-modules] [--target-record file.json] [--preview] [--json]
     # --fault-edit (JS/TS): one exact edit inside the function, in the format probe-fault takes; --preview prints the function's "location" for it
+    # --member (JS/TS, with --fault-edit or --preview): a private method, getter or non-exported function of the same file as the place of the edit;
+    #   recorded for the target only when the target reaches it in the file and the test ran the target
     # --link-node-modules: use the repository's installed packages in the proof's copies (needed when the copy cannot load its packages)
     # runs the dynamic targeted-proof oracle and writes a metadata-only ledger certificate only when baseline-green → mutant assertion-fail closes
     # --target-record: a changed-target record, rebuilt from the file, git and the graph and refused on any difference
@@ -1302,6 +1304,8 @@ async function main(): Promise<number> {
       }
       const proveOpts: Omit<DynamicProofOptions, "preview"> = {
         ...(proveEdit ? { fault_edit: proveEdit } : {}),
+        // A private method, getter or helper of the target's file as the place of the edit.
+        ...(typeof flags.member === "string" && flags.member.trim() !== "" ? { member: flags.member.trim() } : {}),
         target_symbol:
           typeof flags["target-symbol"] === "string"
             ? flags["target-symbol"]
@@ -1328,10 +1332,10 @@ async function main(): Promise<number> {
         run_id: typeof flags["run-id"] === "string" ? flags["run-id"] : undefined,
         ...(targetRecord !== undefined ? { target_record: targetRecord } : {})
       };
-      let res;
+      let res: DynamicProofResult | DynamicProofPreview | DynamicProofUncredited;
       try {
         // --preview: the diff the mutation would make, and nothing else (no test run, no ledger record).
-        res = asBool(flags.preview, false) ? opDynamicProof(cwd, { ...proveOpts, preview: true }) : opDynamicProof(cwd, proveOpts);
+        res = asBool(flags.preview, false) ? opDynamicProof(cwd, { ...proveOpts, preview: true }) : (opDynamicProof(cwd, proveOpts) as DynamicProofResult | DynamicProofUncredited);
       } catch (e) {
         // A named refusal keeps its code in the JSON error envelope.
         if (json && e instanceof ProofRefusalError) {
@@ -1343,6 +1347,18 @@ async function main(): Promise<number> {
       if ("preview" in res) {
         if (json) printJson(res);
         else process.stdout.write(res.diff);
+        return 0;
+      }
+      if ("credited" in res) {
+        // The edit lay in a private member and the proof is not recorded for the public function.
+        if (json) printJson(res);
+        else {
+          out(`Dynamic proof: not recorded`);
+          out(`  target:      ${res.target_symbol}`);
+          out(`  member:      ${res.member}`);
+          out(`  oracle:      ${res.oracle.status}${res.oracle.reason ? ` (${res.oracle.reason})` : ""}`);
+          out(`  credit:      ${res.credit_reason}`);
+        }
         return 0;
       }
       if (json) printJson(res);

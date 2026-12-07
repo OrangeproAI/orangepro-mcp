@@ -24,6 +24,7 @@ export const VALUE_FLAGS = new Set([
   "store-volume",
   "add-to",
   "fault-edit",
+  "member",
   "max-candidates",
   "agent-pass",
   "assertion",

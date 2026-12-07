@@ -1231,6 +1231,8 @@ describe("position route — the shapes a search by name got wrong", { timeout: 
     const repo = makeRepo(
       {
         "lib/typed.ts": "export function box(n: number): { n: number } {\n  return { n };\n}\n",
+        "lib/generic.ts": "export function wrap<T extends { n: number }>(v: T): T {\n  return v;\n}\n",
+        "lib/arrowtyped.ts": "export const pair = (n: number): Promise<{ a: number; b: { c: number } }> => {\n  return Promise.resolve({ a: n, b: { c: n } });\n};\n",
         "lib/strings.ts": "export function open(s: string): string {\n  return s + '{';\n}\n",
         "lib/arrow.ts": "export const twice = (n: number) => n * 2;\n",
         "lib/plain.ts": "export function plain(n: number): number {\n  return n + 1;\n}\nexport function other(n: number): number {\n  return n - 1;\n}\n"
@@ -1243,7 +1245,13 @@ describe("position route — the shapes a search by name got wrong", { timeout: 
       if (!located.ok) throw new Error(located.reason);
       return runSpike(["--root", repo, "--target", rel, "--method", name, "--replacement", KILL, "--preview", "--json", ...edit(locationArgs(located.location))]).json;
     };
-    expect(spikeWith("lib/typed.ts", "box")).toMatchObject({ status: "refused", refusal: "brace_in_signature" });
+    // A return type written with braces is told from the body: a `:` follows the parameter list, and the
+    // type's braces are balanced before the body's own brace. Braces in a type parameter are still refused.
+    const typed = spikeWith("lib/typed.ts", "box");
+    expect(typed.status).toBe("preview");
+    expect(typed.diff).toContain("-  return { n };");
+    expect(spikeWith("lib/arrowtyped.ts", "pair").status).toBe("preview");
+    expect(spikeWith("lib/generic.ts", "wrap")).toMatchObject({ status: "refused", refusal: "brace_in_signature" });
     expect(spikeWith("lib/strings.ts", "open")).toMatchObject({ status: "refused", refusal: "brace_in_string" });
     // A position that names another function, or carries another function's hash.
     const swap = (flag: string, value: string) => (args: string[]): string[] => args.map((v, i) => (args[i - 1] === flag ? value : v));
@@ -1940,5 +1948,166 @@ describe("opDynamicProof — a fault given as one exact edit", { timeout: 120_00
     expect(refusalOf(() => run({ fault_edit: editIn(W, OLD) })).code).toBe("no_op_mutation");
     expect(() => run({ fault_edit: good, replacement: KILL })).toThrow(/--replacement or --fault-edit, not both/);
     expect(() => run({ fault_edit: good, replacement_mode: "promise-json" })).toThrow(/does not apply to --fault-edit/);
+  });
+});
+
+// An exact edit inside a private member, given with the public function as the target (pre-registration PM).
+// Recorded for the public function only when it reaches the member in the file, the test ran it, and the
+// test failed at its assertion; otherwise the verdict is returned and nothing is written to the ledger.
+describe("opDynamicProof — an exact edit inside a private member", { timeout: 180_000 }, () => {
+  const TILL = [
+    "'use strict';",
+    "",
+    "class Till {",
+    "  #rate = 2;",
+    "  total(items) {",
+    "    return this.#sum(items) * this.rate;",
+    "  }",
+    "  sumOnly(items) {",
+    "    return this.#sum(items);",
+    "  }",
+    "  count(items) {",
+    "    return this.#one() * items.length;",
+    "  }",
+    "  get rate() {",
+    "    return this.#rate;",
+    "  }",
+    "  #sum(items) {",
+    "    return items.reduce(function (a, b) { return a + b; }, 0);",
+    "  }",
+    "  #one() {",
+    "    return 1;",
+    "  }",
+    "}",
+    "",
+    "module.exports = { Till };",
+    ""
+  ].join("\n");
+  const testFile = (body: string): string => ["const assert = require('node:assert/strict');", "const { Till } = require('../lib/till');", "describe('till', () => {", `  it('checks', () => { ${body} });`, "});", ""].join("\n");
+  const FILES = {
+    "lib/index.js": "module.exports = require('./till');\n",
+    "lib/till.js": TILL,
+    "test/total.test.js": testFile("assert.equal(new Till().total([2, 3]), 10);"),
+    "test/sum-only.test.js": testFile("assert.equal(new Till().sumOnly([2, 3]), 5);"),
+    "test/count.test.js": testFile("assert.equal(new Till().count([2, 3]), 2);"),
+    "test/weak.test.js": testFile("new Till().total([2, 3]); assert.ok(true);"),
+    "test/elsewhere.test.js": testFile("assert.equal(new Till().count([2, 3]), 2);")
+  };
+  const TARGET = "sym:lib/till.js#Till.total";
+
+  function memberEdit(W: string, member: string, old: string, replacement: string): FaultEditInput {
+    const shown = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "", member, preview: true }, deps) as { location?: SourceLocation };
+    const location = shown.location!;
+    const bytes = readFileSync(path.join(W, "lib/till.js"));
+    const start = bytes.indexOf(old, location.body.start);
+    expect(start).toBeGreaterThan(location.body.start);
+    expect(start).toBeLessThan(location.body.end);
+    return { location: { ...location, edit: { start, end: start + Buffer.byteLength(old), original_sha256: sha256(Buffer.from(old)), replacement } }, original_text: old };
+  }
+  const ledgerOf = (W: string): string => {
+    const file = path.join(W, ".orangepro", "ledger.json");
+    return existsSync(file) ? readFileSync(file, "utf8") : "";
+  };
+
+  it("shows a private member's position and whether the target reaches it, and writes nothing", () => {
+    const W = makeWorkspace(FILES, "member-ws");
+    const before = snapshot(W);
+    const sum = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "", member: "#sum", preview: true }, deps) as { member?: string; reaches?: boolean; location?: SourceLocation };
+    expect(sum).toMatchObject({ preview: true, member: "Till.#sum", reaches: true });
+    expect(sum.location).toMatchObject({ file: "lib/till.js", route: "position", name: "#sum" });
+    const one = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "", member: "Till.#one", preview: true }, deps) as { reaches?: boolean };
+    expect(one.reaches).toBe(false);
+    expect(refusalOf(() => opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "", member: "#missing", preview: true }, deps)).code).toBe("symbol_not_found");
+    expect(snapshot(W)).toEqual(before);
+  });
+
+  it("records the proof for the public function when it reaches the member, the test ran it, and the test failed at its assertion", () => {
+    const W = makeWorkspace(FILES, "member-ws");
+    const source = readFileSync(path.join(W, "lib/till.js"));
+    const result = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/total.test.js", member: "#sum", fault_edit: memberEdit(W, "#sum", "}, 0);", "}, 1);"), runner: "mocha" }, deps);
+    expect("record" in result && result.record).toMatchObject({ target_symbol: TARGET, closed: true });
+    expect(JSON.stringify(result)).toContain("via:Till.#sum");
+    expect((result as { oracle: { reached?: Record<string, string> } }).oracle).toBeDefined();
+    expect(readFileSync(path.join(W, "lib/till.js")).equals(source)).toBe(true);
+  });
+
+  it("records it through a getter too", () => {
+    const W = makeWorkspace(FILES, "member-ws");
+    const result = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/total.test.js", member: "rate", fault_edit: memberEdit(W, "rate", "this.#rate;", "this.#rate + 1;"), runner: "mocha" }, deps);
+    expect("record" in result && result.record.closed).toBe(true);
+    expect(JSON.stringify(result)).toContain("via:Till.rate");
+  });
+
+  it("does not credit a function that does not reach the member, though the test caught the fault", () => {
+    const W = makeWorkspace(FILES, "member-ws");
+    const before = ledgerOf(W);
+    const result = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/count.test.js", member: "#one", fault_edit: memberEdit(W, "#one", "return 1;", "return 2;"), runner: "mocha" }, deps);
+    expect(result).toMatchObject({ credited: false, member: "Till.#one", target_symbol: TARGET });
+    expect((result as { credit_reason: string }).credit_reason).toBe("not credited: Till.total does not reach Till.#one inside this file");
+    expect((result as { oracle: { proven: boolean } }).oracle.proven).toBe(true);
+    expect("record" in result).toBe(false);
+    expect(ledgerOf(W)).toBe(before);
+  });
+
+  it("does not credit a function the test never ran, though it reaches the member and the test caught the fault", () => {
+    const W = makeWorkspace(FILES, "member-ws");
+    const before = ledgerOf(W);
+    const result = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/sum-only.test.js", member: "#sum", fault_edit: memberEdit(W, "#sum", "}, 0);", "}, 1);"), runner: "mocha" }, deps);
+    expect(result).toMatchObject({ credited: false, member: "Till.#sum" });
+    expect((result as { credit_reason: string }).credit_reason).toBe("not credited: the test did not run Till.total (it never ran)");
+    expect((result as { oracle: { reached?: Record<string, string> } }).oracle.reached).toEqual({ edited: "ran", target: "never_ran" });
+    expect(ledgerOf(W)).toBe(before);
+  });
+
+  it("says ran but missed, or not exercised, for a fault the test passes on, and records nothing", () => {
+    const W = makeWorkspace(FILES, "member-ws");
+    const before = ledgerOf(W);
+    const missed = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/weak.test.js", member: "#sum", fault_edit: memberEdit(W, "#sum", "}, 0);", "}, 1);"), runner: "mocha" }, deps);
+    expect(missed).toMatchObject({ credited: false });
+    expect((missed as { oracle: { status: string; reach?: string } }).oracle).toMatchObject({ status: "associated_survived", reach: "ran" });
+    const unrun = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/elsewhere.test.js", member: "#sum", fault_edit: memberEdit(W, "#sum", "}, 0);", "}, 1);"), runner: "mocha" }, deps);
+    expect((unrun as { oracle: { status: string; reach?: string } }).oracle).toMatchObject({ status: "not_exercised", reach: "never_ran" });
+    expect(ledgerOf(W)).toBe(before);
+  });
+
+  it("an edit in the public function itself that the test passes on says whether the test ran it", () => {
+    const W = makeWorkspace();
+    const location = (opDynamicProof(W, { target_symbol: "sym:lib/basket.js#basket.total", source: W, test_path: "", replacement: KILL, preview: true }, deps) as { location?: SourceLocation }).location!;
+    const bytes = readFileSync(path.join(W, "lib/basket.js"));
+    const old = "}, 0);";
+    const start = bytes.indexOf(old, location.body.start);
+    const edit: FaultEditInput = { location: { ...location, edit: { start, end: start + old.length, original_sha256: sha256(Buffer.from(old)), replacement: "}, 0 + 0);" } }, original_text: old };
+    const result = opDynamicProof(W, { target_symbol: "sym:lib/basket.js#basket.total", source: W, test_path: "test/basket.test.js", fault_edit: edit, runner: "mocha" }, deps) as { oracle: { status: string; reach?: string }; record: { closed: boolean } };
+    expect(result.oracle).toMatchObject({ status: "associated_survived", reach: "ran" });
+    expect(result.record.closed).toBe(false);
+  });
+
+  it("tells a statement the test reached from one it did not, inside a function the test did run", () => {
+    const GATE = ["'use strict';", "", "var gate = module.exports = {};", "", "gate.sum = function (items) {", "  if (items.length === 0) {", "    return 0;", "  }", "  return items.reduce(function (a, b) { return a + b; }, 0);", "};", ""].join("\n");
+    const gateTest = (body: string): string => ["const assert = require('node:assert/strict');", "const gate = require('../lib/gate');", "describe('gate', () => {", `  it('checks', () => { ${body} });`, "});", ""].join("\n");
+    const W = makeWorkspace({ "lib/index.js": "module.exports = require('./gate');\n", "lib/gate.js": GATE, "test/empty.test.js": gateTest("assert.equal(gate.sum([]), 0);"), "test/weak.test.js": gateTest("assert.ok(gate.sum([1]) > 0);") }, "statement-ws");
+    const symbol = "sym:lib/gate.js#gate.sum";
+    const location = (opDynamicProof(W, { target_symbol: symbol, source: W, test_path: "", replacement: KILL, preview: true }, deps) as { location?: SourceLocation }).location!;
+    const bytes = readFileSync(path.join(W, "lib/gate.js"));
+    const old = "}, 0);";
+    const start = bytes.indexOf(old, location.body.start);
+    const edit: FaultEditInput = { location: { ...location, edit: { start, end: start + old.length, original_sha256: sha256(Buffer.from(old)), replacement: "}, 1);" } }, original_text: old };
+    // The test runs `sum`, which returns before the edited statement: not exercised, although the function ran.
+    const early = opDynamicProof(W, { target_symbol: symbol, source: W, test_path: "test/empty.test.js", fault_edit: edit, runner: "mocha" }, deps) as { oracle: { status: string; reach?: string } };
+    expect(early.oracle).toMatchObject({ status: "not_exercised", reach: "never_ran" });
+    // This test reaches the edited statement and still passes: ran but missed.
+    const weak = opDynamicProof(W, { target_symbol: symbol, source: W, test_path: "test/weak.test.js", fault_edit: edit, runner: "mocha" }, deps) as { oracle: { status: string; reach?: string } };
+    expect(weak.oracle).toMatchObject({ status: "associated_survived", reach: "ran" });
+  });
+
+  it("refuses --member without an edit, and an edit that names the target's own position when a member is given", () => {
+    const W = makeWorkspace(FILES, "member-ws");
+    expect(() => opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/total.test.js", member: "#sum", replacement: KILL }, deps)).toThrow(/--member needs --fault-edit/);
+    const own = opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "", replacement: KILL, preview: true }, deps) as { location?: SourceLocation };
+    const bytes = readFileSync(path.join(W, "lib/till.js"));
+    const old = "* this.rate";
+    const start = bytes.indexOf(old, own.location!.body.start);
+    const targetEdit: FaultEditInput = { location: { ...own.location!, edit: { start, end: start + old.length, original_sha256: sha256(Buffer.from(old)), replacement: "+ this.rate" } }, original_text: old };
+    expect(refusalOf(() => opDynamicProof(W, { target_symbol: TARGET, source: W, test_path: "test/total.test.js", member: "#sum", fault_edit: targetEdit, runner: "mocha" }, deps)).code).toBe("edit_mismatch");
   });
 });
