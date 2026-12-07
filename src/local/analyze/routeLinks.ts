@@ -121,7 +121,7 @@ function scriptKind(rel: string): ts.ScriptKind {
   return ts.ScriptKind.JS;
 }
 
-function literalText(node: ts.Node | undefined): string | null {
+export function literalText(node: ts.Node | undefined): string | null {
   if (!node) return null;
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
   return null;
@@ -519,7 +519,7 @@ export function computeRouteLinks(input: {
 }
 
 /** The request's path as segments; a template part stands for one whole segment (`null` = any value). */
-function requestSegments(node: ts.Expression): Array<string | null> | null {
+export function requestSegments(node: ts.Expression): Array<string | null> | null {
   const lit = literalText(node);
   if (lit !== null) {
     if (/^[a-z]+:\/\//i.test(lit)) return null;
@@ -547,7 +547,7 @@ function isPatternRoute(path: string): boolean {
 }
 
 /** Literal and `:param` segments only; a wildcard or pattern route matches nothing it could be confused with. */
-function pathMatches(routePath: string, segments: Array<string | null>): boolean {
+export function pathMatches(routePath: string, segments: Array<string | null>): boolean {
   const parts = routePath.split("/").filter(Boolean);
   if (parts.some((p) => /[*()?+]/.test(p))) return parts.length === 0 ? false : wildcardMatch(parts, segments);
   if (parts.length !== segments.length) return false;

@@ -49,6 +49,8 @@ import { opProbeCandidates, renderCandidates, scopeWords, suppliedOracle as supp
 import { addonStatusFor, addonStatusLine } from "./plugins.js";
 import { opTestBrief, opVerifyTest, renderTestBrief, renderVerifyTest } from "./candidateTest.js";
 import { opExportTests, renderExportTests } from "./exportTests.js";
+import { dockerSystemHost } from "./system/outer.js";
+import { opSystemProbe, SystemProbeRefusal, type SystemProbeOptions } from "./system/systemProbe.js";
 import { opDraftTest, renderDraftTest } from "./draftTest.js";
 import { systemClock } from "./util/time.js";
 import { opRecipeDbSqljs } from "./recipe/dbSqljs.js";
@@ -189,6 +191,12 @@ Usage:
   opro export-tests --from-run <verify-test run folder> [--source <checkout>] [--json]
     # from a verified_gap run: orangepro-tests.patch (test-only), diagnostic-fault.patch, a fresh replay inside the container
     # (the whole suite, with the patch, with the patch on the same fault, restored), verification-receipt.json (rows A-H) and summary.html
+  opro system-probe --profile <system-profile.json> --repos <id>=<checkout>[,<id>=<checkout>…] --file <path> --function <name> (--fault <operator>@<byte> | --fault-edit <file.json>) [--tests <file>[,<file>…]] [--expected-behavior <text>] [--assisted] [--allow-pull] [--remove-leftovers] [--json]
+    # one fault in one function of one service of a system made of several repositories: deploys the whole system (compose) inside one
+    # outer container that runs its own Docker daemon, runs the system's own tests on the original twice and on the fault once, and
+    # prints caught / ran but missed / not exercised / can't tell; the outer container mounts only the run folder (never the host's
+    # Docker socket) and has no network while the system or its tests run; nothing is pulled without --allow-pull;
+    # writes .orangepro/system-runs/<run-id>/ (the result field decides; the exit code is 0 for every result)
   opro install-github-action [path] --profile-from <folder> [--base <branch>] [--opro-version <x.y.z> --build <sha256>] [--deliver draft-pr] [--dry-run | --yes] [--json]
   opro install-github-action [path] --uninstall [--yes] [--json]
     # preview by default (writes nothing): a post-merge workflow (.github/workflows/orangepro-proof.yml, contents: read, pinned actions)
@@ -970,6 +978,61 @@ async function main(): Promise<number> {
       if (json) printJson(res);
       else for (const line of renderProbeFault(res)) out(line);
       return 0;
+    }
+
+    case "system-probe": {
+      const need = (flag: string): string => {
+        const value = flags[flag];
+        if (typeof value !== "string" || value.trim() === "") throw new Error(`system-probe requires --${flag}`);
+        return value;
+      };
+      const repositories: Record<string, string> = {};
+      for (const pair of need("repos").split(",")) {
+        const eq = pair.indexOf("=");
+        if (eq <= 0 || eq === pair.length - 1) throw new Error(`--repos takes <id>=<checkout> pairs separated by commas; got ${JSON.stringify(pair)}`);
+        repositories[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+      }
+      let faultEdit: SystemProbeOptions["fault_edit"];
+      if (typeof flags["fault-edit"] === "string") {
+        try {
+          faultEdit = JSON.parse(readFileSync(resolve(cwd, flags["fault-edit"]), "utf8")) as SystemProbeOptions["fault_edit"];
+        } catch (e) {
+          throw new Error(`--fault-edit ${flags["fault-edit"]} could not be read as JSON: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      try {
+        const res = opSystemProbe(
+          cwd,
+          {
+            profile: readFileSync(resolve(cwd, need("profile"))),
+            repositories,
+            file: need("file"),
+            function: need("function"),
+            ...(typeof flags.fault === "string" ? { fault: flags.fault } : {}),
+            ...(faultEdit ? { fault_edit: faultEdit } : {}),
+            ...(typeof flags.tests === "string" ? { tests: flags.tests.split(",").map((file) => file.trim()).filter(Boolean) } : {}),
+            ...(typeof flags["expected-behavior"] === "string" ? { expected_behavior: flags["expected-behavior"] } : {}),
+            assisted: asBool(flags.assisted, false),
+            allow_pull: asBool(flags["allow-pull"], false),
+            remove_leftovers: asBool(flags["remove-leftovers"], false),
+            ...(typeof flags["store-volume"] === "string" ? { store_volume: flags["store-volume"] } : {})
+          },
+          { host: dockerSystemHost() }
+        );
+        if (json) printJson({ result: res.verdict.outcome, run_id: res.run_id, run_dir: res.run_dir, verdict: res.verdict, record: res.record });
+        else {
+          for (const line of res.lines) out(line);
+          out(`Run folder: ${res.run_dir}`);
+        }
+        return 0;
+      } catch (e) {
+        if (e instanceof SystemProbeRefusal) {
+          if (json) printJson({ error: e.message, refusal: e.code });
+          else err(`system-probe refused (${e.code}): ${e.message}`);
+          return 1;
+        }
+        throw e;
+      }
     }
 
     case "export-tests": {

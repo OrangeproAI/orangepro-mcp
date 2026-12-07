@@ -17,6 +17,11 @@ export interface ParsedArgs {
  * is preserved as a positional rather than swallowed as the flag's value.
  */
 export const VALUE_FLAGS = new Set([
+  "repos",
+  "function",
+  "file",
+  "expected-behavior",
+  "store-volume",
   "add-to",
   "fault-edit",
   "max-candidates",
