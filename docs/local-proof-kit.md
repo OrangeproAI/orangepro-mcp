@@ -581,6 +581,31 @@ never ran the function and no build was named, `opro prove` prints a hint saying
   its `reason` says whether it failed at an assertion, did not compile, or failed some other way.
   None of this text is written to the ledger.
 
+**The Python proof's replacement value, and what counts as a catch.**
+
+- **A ready-made value where one fits.** The function's body is replaced by a return of `False`, `''`,
+  `0`, `None`, `{}` or `[]`, chosen from the declared return type (or from a direct equality in the
+  test, for a function with no annotation).
+- **A placeholder for every other return type** (a class, a model, a protocol, or no annotation on a
+  function that returns a value). The body returns an object defined inside the mutated function: it
+  equals nothing but another placeholder, is false and empty, has a fixed hash and text
+  (`<value replaced by OrangePro>`), is not awaitable, and answers any ordinary attribute, call or
+  index with itself. A test that compares anything about the result with an expected value fails at
+  its own `assert`. A test that only checks the result is not `None`, reads it without comparing, or
+  compares it only with another call of the same function, survives and is never Proven. Like
+  every ready-made value, the placeholder is false in a condition: a test whose only check is that
+  the result is truthy (`assert result`) is caught by it, although a wrong value that happened to be
+  truthy would pass that test. Ordering, arithmetic and sorting on it raise `TypeError`, which ends
+  the run before an assertion and is never a catch. The ledger
+  records it as `sentinel_source: placeholder:any_return_type`. Generators are still refused.
+- **Two functions with one name in a file** are told apart by the class the symbol names
+  (`sym:file.py#Class.method`). Without a class, or if it is still ambiguous, the proof is refused.
+- **A catch** is a failure of the selected test at its own assertion: pytest reports an
+  `AssertionError`, or the test's own `pytest.raises(...)` block ends without raising
+  (`Failed: DID NOT RAISE`). Any other error, including `pytest.fail`, is not a catch. The second
+  form is new in proof rule `orangepro.targeted_mutation_oracle.v6`; a result records the rule it was
+  judged under (`oracle_version`), and the first run after upgrading is a full run.
+
 **A workspace, and a build after a change.** A repository of several packages often has a
 `node_modules` in each package and tests that import a sibling's built files.
 - Every `node_modules` folder of the checkout (the root's and each package's own) is mounted

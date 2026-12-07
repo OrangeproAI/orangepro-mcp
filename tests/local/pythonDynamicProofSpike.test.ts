@@ -15,11 +15,12 @@ const PYTHON = spawnSync("python3", ["--version"], { encoding: "utf8", stdio: ["
 const FALLBACK_PYTHON = HAS_PYTHON ? "python" : "python3";
 const UV_PROJECT = "[project]\nname='r7-proof'\nversion='0.0.1'\nrequires-python='>=3.12'\ndependencies=['pytest']\n[tool.uv]\n";
 
-function runSpike(fixture: string, args: { test?: string; target?: string; func?: string; mode?: "sentinel" | "equivalent"; preflight?: boolean; pythonRunner?: string; skipPreflight?: boolean; timeoutMs?: number }) {
+function runSpike(fixture: string, args: { className?: string; test?: string; target?: string; func?: string; mode?: "sentinel" | "equivalent"; preflight?: boolean; pythonRunner?: string; skipPreflight?: boolean; timeoutMs?: number }) {
   const command = [spike, "--root", fixture, "--test", args.test ?? "tests/test_app.py::test_adds_two_numbers"];
   if (args.preflight) command.push("--preflight");
   else command.push("--target", args.target ?? "app.py", "--func", args.func ?? "add", "--mode", args.mode ?? "sentinel");
   if (args.pythonRunner) command.push("--python-runner", args.pythonRunner);
+  if (args.className) command.push("--class-name", args.className);
   if (args.skipPreflight) command.push("--skip-preflight");
   if (args.timeoutMs) command.push("--timeout-ms", String(args.timeoutMs));
   command.push("--json");
@@ -196,7 +197,7 @@ describe.skipIf(!HAS_UV)("python dynamic proof spike (R7.1)", () => {
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   }, TEST_TIMEOUT);
 
-  it("fails closed for an unannotated function without a direct type-constraining oracle", () => {
+  it("gives an unannotated function that returns a value the placeholder; an ordering comparison on it is an error, never a catch", () => {
     const fixture = tempPythonProject({
       "pyproject.toml": UV_PROJECT,
       "app.py": "def answer():\n    return 42\n",
@@ -204,9 +205,11 @@ describe.skipIf(!HAS_UV)("python dynamic proof spike (R7.1)", () => {
     });
     try {
       const verdict = runSpike(fixture, { test: "tests/test_app.py::test_answer", target: "app.py", func: "answer" });
+      // `placeholder > 0` raises TypeError: the test stopped before any assertion mismatch.
+      expect(verdict.proven).toBe(false);
       expect(verdict.status).toBe("unrunnable");
-      expect(verdict.category).toBe("mutation_unsupported");
-      expect(verdict.reason).toContain("return_annotation_or_observed_oracle_required");
+      expect(verdict.reason).toBe("pytest failure raised before a trusted assertion mismatch");
+      expect(verdict.mutation).toEqual({ sentinel: "_OrangeProReplacedValue()", source: "placeholder:any_return_type" });
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   }, TEST_TIMEOUT);
 
@@ -276,7 +279,7 @@ describe.skipIf(!HAS_UV)("python dynamic proof spike (R7.1)", () => {
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   }, TEST_TIMEOUT);
 
-  it("still refuses an unannotated function that returns a value on any path", () => {
+  it("proves an unannotated function that returns a value on some path when the test checks the result", () => {
     const fixture = tempPythonProject({
       "pyproject.toml": UV_PROJECT,
       "app.py": "def pick(flag):\n    if flag:\n        return 'yes'\n    print('no')\n",
@@ -284,8 +287,9 @@ describe.skipIf(!HAS_UV)("python dynamic proof spike (R7.1)", () => {
     });
     try {
       const verdict = runSpike(fixture, { test: "tests/test_app.py::test_pick", target: "app.py", func: "pick" });
-      expect(verdict.status).toBe("unrunnable");
-      expect(verdict.reason).toContain("return_annotation_or_observed_oracle_required");
+      // The placeholder is false in a condition, so `assert pick(True)` fails at the assertion.
+      expect(verdict.status).toBe("proven");
+      expect(verdict.mutation).toEqual({ sentinel: "_OrangeProReplacedValue()", source: "placeholder:any_return_type" });
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   }, TEST_TIMEOUT);
 
@@ -538,4 +542,181 @@ describe.skipIf(!HAS_UV)("python dynamic proof spike (R7.1)", () => {
       expect(verdict.mutation).toEqual({ sentinel: "{}", source: "annotation:mapping" });
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   }, TEST_TIMEOUT);
+});
+
+// A fault for any return type (pre-registration PY, 5 Dec 2026): a placeholder where no ready-made value
+// fits, the function picked by its class when a name occurs twice, and pytest's own "DID NOT RAISE".
+const MUTATE = path.join(root, "scripts/spikes/python-mutate.py");
+const PLACEHOLDER = { sentinel: "_OrangeProReplacedValue()", source: "placeholder:any_return_type" };
+const MODEL_APP = [
+  "from dataclasses import dataclass",
+  "",
+  "@dataclass",
+  "class Order:",
+  "    total: int",
+  "",
+  "async def unused() -> Order:",
+  "    return Order(0)",
+  "",
+  "def make(total: int) -> Order:",
+  "    if total < 0:",
+  "        raise ValueError('negative total')",
+  "    return Order(total)",
+  ""
+].join("\n");
+
+describe.skipIf(!HAS_UV)("python proof: a fault for any return type", () => {
+  const project = (tests: string): string => tempPythonProject({ "pyproject.toml": UV_PROJECT, "app.py": MODEL_APP, "tests/test_app.py": tests });
+  const prove = (fixture: string, test: string) => runSpike(fixture, { test: `tests/test_app.py::${test}`, target: "app.py", func: "make" });
+
+  it("returns a placeholder for a class return type, and a test that compares a field fails at its own assert", () => {
+    const fixture = project("from app import make\n\ndef test_total():\n    assert make(5).total == 5\n");
+    try {
+      const verdict = prove(fixture, "test_total");
+      expect(verdict.status).toBe("proven");
+      expect(verdict.reason).toBe("mutant failed at a trusted pytest assertion");
+      expect(verdict.mutation).toEqual(PLACEHOLDER);
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("is never Proven by a test that does not compare the result: it survives, and the run is seen", () => {
+    const fixture = project("from app import make\n\ndef test_weak():\n    result = make(5)\n    assert result is not None\n    result.total\n");
+    try {
+      const verdict = prove(fixture, "test_weak");
+      expect(verdict.proven).toBe(false);
+      expect(verdict.status).toBe("associated_survived");
+      expect(verdict.reach).toBe("ran");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("is not Proven by a test that compares the output only with another call of the same function", () => {
+    // Both sides are the placeholder. Two placeholders are equal, as two results of any consistently wrong
+    // function would be, so the test passes on the fault: it survives, and is not counted as a catch.
+    const fixture = project("from app import make\n\ndef test_same_call():\n    assert make(5) == make(5)\n    assert make(5).total == make(5).total\n");
+    try {
+      const verdict = prove(fixture, "test_same_call");
+      expect(verdict.proven).toBe(false);
+      expect(verdict.status).toBe("associated_survived");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("never proves a change-nothing mutant of a class-typed function", () => {
+    const fixture = project("from app import make\n\ndef test_total():\n    assert make(5).total == 5\n");
+    try {
+      const verdict = runSpike(fixture, { test: "tests/test_app.py::test_total", target: "app.py", func: "make", mode: "equivalent" });
+      expect(verdict.proven).toBe(false);
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("counts pytest's DID NOT RAISE in the selected test as that test's assertion failing", () => {
+    const fixture = project("import pytest\nfrom app import make\n\ndef test_refuses_negative():\n    with pytest.raises(ValueError):\n        make(-1)\n");
+    try {
+      const verdict = prove(fixture, "test_refuses_negative");
+      expect(verdict.status).toBe("proven");
+      expect(verdict.mutant.assertionFailure).toBe(true);
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("does not count any other pytest Failed (pytest.fail) as an assertion", () => {
+    const fixture = project("import pytest\nfrom app import make\n\ndef test_fail_call():\n    if not make(5):\n        pytest.fail('no order')\n");
+    try {
+      const verdict = prove(fixture, "test_fail_call");
+      expect(verdict.proven).toBe(false);
+      expect(verdict.status).toBe("unrunnable");
+      expect(verdict.reason).toBe("pytest failure raised before a trusted assertion mismatch");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("picks the function inside the symbol's class when the name occurs twice, and stays refused without the class", () => {
+    const fixture = tempPythonProject({
+      "pyproject.toml": UV_PROJECT,
+      "app.py": "class Resource:\n    def agent(self) -> int:\n        return 1\n\nclass Selector:\n    def agent(self) -> int:\n        return 2\n",
+      "tests/test_app.py": "from app import Resource, Selector\n\ndef test_resource():\n    assert Resource().agent() == 1\n\ndef test_selector():\n    assert Selector().agent() == 2\n"
+    });
+    try {
+      const bare = runSpike(fixture, { test: "tests/test_app.py::test_resource", target: "app.py", func: "agent" });
+      expect(bare.status).toBe("unrunnable");
+      expect(bare.reason).toContain("ambiguous_function");
+      const picked = runSpike(fixture, { test: "tests/test_app.py::test_resource", target: "app.py", func: "agent", className: "Resource" });
+      expect(picked.status).toBe("proven");
+      // The other class's function is untouched: its own test passes on the same mutant.
+      const other = runSpike(fixture, { test: "tests/test_app.py::test_selector", target: "app.py", func: "agent", className: "Resource" });
+      expect(other.proven).toBe(false);
+      expect(other.status).toBe("not_exercised");
+      const missing = runSpike(fixture, { test: "tests/test_app.py::test_resource", target: "app.py", func: "agent", className: "Nothing" });
+      expect(missing.reason).toContain("function_not_found");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+});
+
+describe("python mutation helper: the placeholder and the ready-made values", () => {
+  const mutated = (source: string, func: string): { result: { ok: boolean; sentinel?: string; sentinel_source?: string; reason?: string }; text: string; dir: string } => {
+    const dir = mkdtempSync(path.join(tmpdir(), "python-mutate-"));
+    const file = path.join(dir, "mod.py");
+    writeFileSync(file, source);
+    const run = spawnSync(PYTHON, [MUTATE, "--file", file, "--func", func], { encoding: "utf8" });
+    return { result: JSON.parse(run.stdout), text: readFileSync(file, "utf8"), dir };
+  };
+
+  it("keeps a ready-made value's mutated code exactly as it was", () => {
+    const { result, text, dir } = mutated("def count(items) -> int:\n    return len(items)\n", "count");
+    try {
+      expect(result).toMatchObject({ ok: true, sentinel: "0", sentinel_source: "annotation:scalar" });
+      expect(text).toBe([
+        "def count(items) -> int:",
+        "    try:",
+        '        __import__("io").open(__import__("os").environ["ORANGEPRO_REACH_FILE"], "a").write("ran\\n")',
+        "    except BaseException:",
+        "        pass",
+        "    return 0",
+        ""
+      ].join("\n"));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("still refuses a generator", () => {
+    const { result, dir } = mutated("class Row: ...\n\ndef rows() -> Row:\n    yield Row()\n", "rows");
+    try {
+      expect(result).toEqual({ ok: false, reason: "unsupported_generator" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("the placeholder never hangs or recurses, has fixed truth, length, hash and text, and is not awaitable", () => {
+    const { result, dir } = mutated("class Row: ...\n\ndef row() -> Row:\n    return Row()\n\nasync def later() -> Row:\n    return Row()\n", "row");
+    try {
+      expect(result).toMatchObject({ ok: true, sentinel: "_OrangeProReplacedValue()", sentinel_source: "placeholder:any_return_type" });
+      const check = [
+        "import copy, inspect, json, sys",
+        "sys.setrecursionlimit(200)",
+        "from mod import row",
+        "value = row()",
+        "deep = value",
+        "for _ in range(50):",
+        "    deep = deep.anything[0]('x', key=1)",
+        "facts = {",
+        "    'list': list(value), 'len': len(value), 'bool': bool(value), 'hash': hash(value) == hash(row()),",
+        "    'repr': repr(value), 'eq_self': value == value, 'eq_other_call': value == row(), 'ne_other_call': value != row(),",
+        "    'eq_real': value == 1 or value == 'x' or value == None or value == object(), 'ne': value != 1, 'in_set': len({value, deep}),",
+        "    'copy': repr(copy.copy(value)), 'json': json.dumps({'v': value}, default=str),",
+        "    'awaitable': inspect.isawaitable(value), 'deep_is_placeholder': type(deep).__name__,",
+        "}",
+        "try:",
+        "    value.__wrapped__",
+        "    facts['dunder'] = 'answered'",
+        "except AttributeError:",
+        "    facts['dunder'] = 'AttributeError'",
+        "print(json.dumps(facts))",
+        ""
+      ].join("\n");
+      writeFileSync(path.join(dir, "check.py"), check);
+      const run = spawnSync(PYTHON, ["check.py"], { cwd: dir, encoding: "utf8", timeout: 20_000 });
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(run.stdout)).toEqual({
+        list: [], len: 0, bool: false, hash: true, repr: "<value replaced by OrangePro>", eq_self: true, eq_other_call: true, ne_other_call: false,
+        eq_real: false, ne: true, in_set: 1,
+        copy: "<value replaced by OrangePro>", json: '{"v": "<value replaced by OrangePro>"}', awaitable: false,
+        deep_is_placeholder: "_OrangeProReplacedValue", dunder: "AttributeError"
+      });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 });

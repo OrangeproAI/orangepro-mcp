@@ -2,10 +2,19 @@
 """Fail-closed Python mutation helper for dynamic proof.
 
 A sentinel is selected from the declared return annotation. An unannotated function
-may use only a direct, unambiguous observed test oracle supplied by the spike, or,
+may use a direct, unambiguous observed test oracle supplied by the spike, or,
 when its own body never returns a value, `None`: it already returns None on every
 path, so the mutation removes only its side effects and cannot change the type a
-caller receives. All other shapes are refused rather than guessing a mutation.
+caller receives.
+
+For every other return type (a class, a model, a protocol, or no annotation on a
+function that returns a value) there is no ready-made value of that type. The body
+then returns a placeholder object defined inside the mutated function: it equals
+nothing but another placeholder, is false and empty, and answers any ordinary
+attribute, call or index with itself. A test that compares anything about the result
+with an expected value fails at its own assert; a test that never looks at the result,
+or that compares it only with another call of the same function, survives. Generators and
+unsupported shapes are still refused.
 """
 
 from __future__ import annotations
@@ -65,6 +74,65 @@ def sentinel_for(annotation: ast.expr | None, oracle_type: str | None) -> tuple[
     return (observed, f"observed_oracle:{oracle_type}") if observed else None
 
 
+PLACEHOLDER_NAME = "_OrangeProReplacedValue"
+PLACEHOLDER_SOURCE = "placeholder:any_return_type"
+# Every placeholder's class carries this mark. Two placeholders are equal to each other (the class is made
+# anew on each call, so `isinstance` cannot say it): a test that compares the function's output with another
+# call of the same function then passes on the fault, exactly as it would on any consistent wrong value.
+PLACEHOLDER_MARK = "_orangepro_replaced_value"
+
+
+def placeholder_class(indent: str) -> list[str]:
+    """The placeholder's class, one statement per line at `indent`.
+
+    It must never hang and must fail plainly where it cannot stand in: it equals only another
+    placeholder (as two results of the same wrong function would be equal), iterating it gives nothing,
+    its length is 0, it is false, it has a fixed hash, it is not awaitable, and a name with two leading
+    underscores is not answered (so a serializer or validator that inspects it does not recurse).
+    """
+    body = indent + "    "
+    return [
+        f"{indent}class {PLACEHOLDER_NAME}:\n",
+        f"{body}__slots__ = ()\n",
+        f"{body}{PLACEHOLDER_MARK} = True\n",
+        f"{body}def __getattr__(self, name):\n",
+        f'{body}    if name.startswith("__"):\n',
+        f"{body}        raise AttributeError(name)\n",
+        f"{body}    return self\n",
+        f"{body}def __call__(self, *args, **kwargs):\n",
+        f"{body}    return self\n",
+        f"{body}def __getitem__(self, key):\n",
+        f"{body}    return self\n",
+        f"{body}def __iter__(self):\n",
+        f"{body}    return iter(())\n",
+        f"{body}def __len__(self):\n",
+        f"{body}    return 0\n",
+        f"{body}def __bool__(self):\n",
+        f"{body}    return False\n",
+        f"{body}def __eq__(self, other):\n",
+        f'{body}    return getattr(type(other), "{PLACEHOLDER_MARK}", False) is True\n',
+        f"{body}def __ne__(self, other):\n",
+        f"{body}    return not self.__eq__(other)\n",
+        f"{body}def __hash__(self):\n",
+        f"{body}    return 0\n",
+        f"{body}def __repr__(self):\n",
+        f'{body}    return "<value replaced by OrangePro>"\n',
+    ]
+
+
+def functions_named(tree: ast.AST, name: str, class_name: str | None) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Every function with this name; with `class_name`, only those written directly inside a class of that name."""
+    found: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    stack: list[tuple[ast.AST, ast.AST | None]] = [(tree, None)]
+    while stack:
+        node, parent = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            if class_name is None or (isinstance(parent, ast.ClassDef) and parent.name == class_name):
+                found.append(node)
+        stack.extend((child, node) for child in ast.iter_child_nodes(node))
+    return found
+
+
 def returns_value(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     """True when the function's own body (not nested functions or classes) returns a value."""
     stack: list[ast.AST] = list(fn.body)
@@ -100,6 +168,8 @@ def main() -> None:
     parser.add_argument("--func", required=True)
     parser.add_argument("--mode", choices=["sentinel", "equivalent"], default="sentinel")
     parser.add_argument("--oracle-type", choices=["bool", "str", "collection", "optional", "scalar"])
+    # The class the symbol names (`Class.method`). Read only when the bare name occurs more than once.
+    parser.add_argument("--class-name")
     args = parser.parse_args()
 
     if args.mode == "equivalent":
@@ -114,10 +184,10 @@ def main() -> None:
     except SyntaxError as exc:
         fail(f"syntax_error:{exc.lineno}")
 
-    candidates: list[ast.FunctionDef | ast.AsyncFunctionDef] = [
-        node for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == args.func
-    ]
+    candidates = functions_named(tree, args.func, None)
+    if len(candidates) > 1 and args.class_name:
+        # Two functions share the name: the symbol's own class says which one is meant.
+        candidates = functions_named(tree, args.func, args.class_name)
     if len(candidates) != 1:
         fail("ambiguous_function" if candidates else "function_not_found")
     fn = candidates[0]
@@ -129,8 +199,9 @@ def main() -> None:
     sentinel = sentinel_for(fn.returns, args.oracle_type)
     if sentinel is None and fn.returns is None and not returns_value(fn):
         sentinel = ("None", "body:no_return_value")
-    if sentinel is None:
-        fail("return_annotation_or_observed_oracle_required")
+    placeholder = sentinel is None
+    if placeholder:
+        sentinel = (f"{PLACEHOLDER_NAME}()", PLACEHOLDER_SOURCE)
     expression, sentinel_source = sentinel
 
     first_body = fn.body[0]
@@ -146,14 +217,14 @@ def main() -> None:
         if not match:
             fail("unsupported_inline_suite")
         body_indent = leading_ws(header_line) + "    "
-        lines[start - 1 : end] = [f"{match.group(1)}:\n", *reach_marker(body_indent), f"{body_indent}return {expression}\n"]
+        lines[start - 1 : end] = [f"{match.group(1)}:\n", *reach_marker(body_indent), *(placeholder_class(body_indent) if placeholder else []), f"{body_indent}return {expression}\n"]
     else:
         indent = leading_ws(lines[start - 1])
         header_indent = leading_ws(lines[fn.lineno - 1])
         if not indent or len(indent.replace("\t", "    ")) <= len(header_indent.replace("\t", "    ")):
             fail("unsupported_suite_indent")
         replacement = f"{indent}return {expression}\n"
-        lines[start - 1 : end] = [*reach_marker(indent), replacement]
+        lines[start - 1 : end] = [*reach_marker(indent), *(placeholder_class(indent) if placeholder else []), replacement]
 
     target.write_text("".join(lines), encoding="utf8")
     print(json.dumps({
