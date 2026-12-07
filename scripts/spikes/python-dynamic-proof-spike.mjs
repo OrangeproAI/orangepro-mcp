@@ -468,6 +468,12 @@ function withoutCapturedSections(text) {
   return out.join("\n");
 }
 
+/** True when the first reported exception is pytest's own "DID NOT RAISE" from a `pytest.raises` block. */
+function didNotRaise(normalized) {
+  const first = normalized.match(/(?:^|\n)E\s+([A-Za-z_][A-Za-z0-9_.]*):\s*([^\n]*)/);
+  return Boolean(first) && (first[1] === "Failed" || first[1].endsWith(".Failed")) && /^DID NOT RAISE\b/.test(first[2]);
+}
+
 function classifyPytest(run, nodeid) {
   if (run.timedOut) return { kind: "otherError", reason: "pytest timed out" };
   if (run.exitCode === 0) return { kind: "passed" };
@@ -476,6 +482,10 @@ function classifyPytest(run, nodeid) {
   if (hasErrorSummary) return { kind: "collectionError", reason: "pytest reported collection/import/setup error" };
   const failedTarget = exactNodeIdPattern(nodeid).test(normalized);
   const exceptionLine = normalized.match(/(?:^|\n)E\s+([A-Za-z_][A-Za-z0-9_.]*):/);
+  // `with pytest.raises(X):` is the test's own stated expectation. When the block ends without raising,
+  // pytest reports `Failed: DID NOT RAISE <X>`: that expectation failed, exactly as an `assert` would.
+  // Any other `Failed:` (pytest.fail, a time-out plugin) is not this and stays an error.
+  if (run.exitCode === 1 && failedTarget && didNotRaise(normalized)) return { kind: "assertionFailure" };
   if (exceptionLine && exceptionLine[1] !== "AssertionError" && !exceptionLine[1].endsWith(".AssertionError")) return { kind: "otherError", reason: "pytest failure raised before a trusted assertion mismatch" };
   const assertionLike = /\bAssertionError\b|(^|\n)E\s+assert\s/m.test(normalized);
   if (run.exitCode === 1 && failedTarget && assertionLike) return { kind: "assertionFailure" };
@@ -506,10 +516,12 @@ function observedOracleType(repoRoot, nodeid, func) {
   return types.length > 0 && types.every((type) => type === types[0]) ? types[0] : null;
 }
 
-function mutate(repoRoot, targetRel, func, mode, timeoutMs, oracleType) {
+function mutate(repoRoot, targetRel, func, mode, timeoutMs, oracleType, className) {
   const helper = path.join(here, "python-mutate.py");
   const args = [helper, "--file", path.join(repoRoot, targetRel), "--func", func, "--mode", mode];
   if (oracleType) args.push("--oracle-type", oracleType);
+  // The class the symbol names; the helper reads it only when the bare name occurs twice in the file.
+  if (className) args.push("--class-name", className);
   const result = spawnSync("python3", args, {
     cwd: repoRoot,
     env: cleanEnv(repoRoot),
@@ -616,7 +628,7 @@ function main() {
       return;
     }
 
-    const mutation = mutate(repoRoot, target.rel, args.func, args.mode, args.timeoutMs, observedOracleType(copiedProjectRoot, relativeTest, args.func));
+    const mutation = mutate(repoRoot, target.rel, args.func, args.mode, args.timeoutMs, observedOracleType(copiedProjectRoot, relativeTest, args.func), typeof args.className === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(args.className) ? args.className : null);
     if (!mutation.ok) {
       emit({ status: "unrunnable", proven: false, category: "mutation_unsupported", reason: `mutation_unsupported: ${mutation.reason}`, runner: "pytest", project_root: projectRootRel, baseline: { exitCode: baseline.exitCode, timedOut: baseline.timedOut }, diagnostics: diagnostic(baseline), mutant: { assertionFailure: false } }, args.json);
       return;

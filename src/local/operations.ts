@@ -2250,6 +2250,10 @@ export function opDynamicProof(
     ];
     if (opts.skip_preflight) args.push("--skip-preflight");
     if (opts.timeout_ms !== undefined) args.push("--timeout-ms", String(opts.timeout_ms));
+    // A method's own class (`sym:file.py#Class.method`): the mutator reads it only when the bare name
+    // occurs more than once in the file, to pick the function inside that class.
+    const pyClass = symbolTarget.memberQualifier?.split(".").pop();
+    if (pyClass && /^[A-Za-z_][A-Za-z0-9_]*$/.test(pyClass)) args.push("--class-name", pyClass);
     const run = (deps.dynamicProofRunner ?? defaultDynamicProofRunner)(args, {
       cwd: pyRoot,
       scriptPath: dynamicProofSpikePathFor("python")
