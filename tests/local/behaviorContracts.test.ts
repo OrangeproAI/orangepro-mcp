@@ -105,4 +105,89 @@ describe("behavior contract extraction", () => {
       })
     ]);
   });
+
+  describe("Express route extraction boundaries", () => {
+    const file = "src/routes/orders.js";
+    const fields = (contracts: ReturnType<typeof extractBehaviorContracts>) =>
+      contracts.map(({ framework, method, path, handler, file }) => ({ framework, method, path, handler, file }));
+
+    it("normalizes a trailing slash and keeps one contract for duplicate calls", () => {
+      const contracts = extractBehaviorContracts(`
+        router.get("/orders/", getOrders);
+        router.get("/orders/", getOrders);
+      `, file);
+
+      expect(fields(contracts)).toEqual([
+        { framework: "express", method: "GET", path: "/orders", handler: "getOrders", file }
+      ]);
+      expect(contracts[0].title).toBe("GET /orders");
+    });
+
+    it("keeps the verb, parameter path and named handler of app.delete", () => {
+      const contracts = extractBehaviorContracts(`
+        app.delete("/orders/:id", removeOrder);
+      `, file);
+
+      expect(fields(contracts)).toEqual([
+        { framework: "express", method: "DELETE", path: "/orders/:id", handler: "removeOrder", file }
+      ]);
+    });
+
+    it("yields one contract per verb in a chained HEAD/OPTIONS route", () => {
+      const contracts = extractBehaviorContracts(`
+        router.route("/").head(headRoot).options(optionsRoot);
+      `, file);
+
+      expect(fields(contracts)).toEqual([
+        { framework: "express", method: "HEAD", path: "/", handler: "headRoot", file },
+        { framework: "express", method: "OPTIONS", path: "/", handler: "optionsRoot", file }
+      ]);
+      expect(new Set(contracts.map((contract) => contract.id)).size).toBe(2);
+    });
+
+    it("yields no contract for a computed method or a nonliteral path", () => {
+      const contracts = extractBehaviorContracts(`
+        const method = "get";
+        const PATH = "/orders";
+        router[method]("/orders", getOrders);
+        router.get(PATH, getOrders);
+      `, file);
+
+      expect(contracts).toEqual([]);
+    });
+
+    it("keeps endpoint metadata for an inline arrow handler without inventing a handler name", () => {
+      const contracts = extractBehaviorContracts(`
+        app.post("/orders", (req, res) => {
+          res.status(201).end();
+        });
+      `, file);
+
+      expect(fields(contracts)).toEqual([
+        { framework: "express", method: "POST", path: "/orders", handler: undefined, file }
+      ]);
+      expect(contracts[0].handler).toBeUndefined();
+    });
+
+    it("produces identical IDs and output when the same input is extracted twice", () => {
+      const source = `
+        router.get("/orders/", getOrders);
+        router.get("/orders/", getOrders);
+        app.delete("/orders/:id", removeOrder);
+        router.route("/").head(headRoot).options(optionsRoot);
+        router[method]("/orders", getOrders);
+        router.get(PATH, getOrders);
+        app.post("/orders", (req, res) => {
+          res.status(201).end();
+        });
+      `;
+      const first = extractBehaviorContracts(source, file);
+      const second = extractBehaviorContracts(source, file);
+
+      expect(first).toHaveLength(5);
+      expect(second).toEqual(first);
+      expect(second.map((contract) => contract.id)).toEqual(first.map((contract) => contract.id));
+      expect(new Set(first.map((contract) => contract.id)).size).toBe(first.length);
+    });
+  });
 });
