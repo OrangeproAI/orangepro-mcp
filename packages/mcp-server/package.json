@@ -1,6 +1,6 @@
 {
   "name": "@orangepro/mcp-server",
-  "version": "0.2.64-demo.1",
+  "version": "0.2.64-demo.12",
   "mcpName": "ai.orangepro/mcp",
   "private": false,
   "description": "Catches behavior regressions after merge, before release. Finds test gaps, generates grounded tests, and proves them with targeted mutation proof. No OrangePro-hosted service or repo upload; optional BYOK sends redacted context to the user's provider.",
@@ -40,7 +40,7 @@
     "README.md"
   ],
   "dependencies": {
-    "@orangepro/orangepro-mcp": "0.2.64-demo.1"
+    "@orangepro/orangepro-mcp": "0.2.64-demo.12"
   },
   "engines": {
     "node": "^22.23.4 || ^24.22.1 || >=26.12.1"

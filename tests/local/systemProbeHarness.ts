@@ -111,6 +111,9 @@ export interface World {
   hostImagePresent: boolean;
   /** Volumes the compose files give the web service, as `compose config` prints them. */
   webVolumes: Array<{ type: string; source: string; target: string }>;
+  /** How many `up` calls fail before one succeeds, and how many were made. */
+  upFailures: number;
+  upCalls: number;
   /** The deploy aids the run asked for, in order. */
   aided: string[];
 }
@@ -136,6 +139,8 @@ export function makeWorld(standIn: StandIn, over: Partial<World> = {}): World {
     hostImagePresent: true,
     webVolumes: [],
     aided: [],
+    upFailures: 0,
+    upCalls: 0,
     ...over
   };
 }
@@ -237,6 +242,8 @@ export function fakeHost(world: World): SystemHost & { request: OuterRequest | n
         if (a.includes("config")) return ok(JSON.stringify({ services: { web: { depends_on: { pay: {} }, volumes: world.webVolumes }, pay: {}, e2e: { depends_on: ["web"] } } }));
         if (a.includes("up")) {
           world.networkAtUp.push(request!.network);
+          world.upCalls++;
+          if (world.upCalls <= world.upFailures) return fail("dependency failed to start: container web is unhealthy");
           deployed = { run, tag: override!.services.pay!.image };
           if (world.markerWorks) writeFileSync(join(request!.runDir, "runs", run, "mark", "loaded"), "");
           return ok();

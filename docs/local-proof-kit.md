@@ -799,7 +799,9 @@ developer to verify.
 - **caught**: a system test that passed on the original, twice, fails at its own assertion on the fault;
 - **ran but missed**: the function ran during the tests with the fault in it, and every test still passed;
 - **not exercised**: the function never ran during the tests;
-- **can't tell**: anything else (the system did not come up, a test failed for another reason, the two original runs disagree, or whether the function ran could not be read).
+- **can't tell**: anything else (the system did not come up, a test failed for another reason, the two original runs disagree on whether the function ran, or whether the function ran could not be read).
+
+The fault is judged only by tests that are steady on the original. A test that fails on the original, or whose result differs between the two original runs, is left out and listed with the reason; nothing the fault run shows makes a test unstable. If no steady test is left, the outcome is "can't tell", never "caught".
 
 The claim is about the named system tests on one pinned revision. It is not a claim that the system is safe.
 
@@ -819,7 +821,7 @@ opro system-probe --profile system-profile.json \
 
 `fault.json` is `{ "original_text": "...", "replacement_text": "..." }`: a small edit inside the function, refused if that text is not there exactly once (give `"start"`, a byte offset, when it is there more than once). `--fault <operator>@<byte>` takes one of the built-in operators.
 
-How a run goes: the original is deployed and tested twice, then the fault once. For each, the target service runs its published image with the one changed file replaced (`layer_over_published`), or an image built from its repository by its own Dockerfile (`built_from_repository`); every other service runs its pinned image. A marker added to the function says whether it ran. Before the tests, the running container is checked to hold the image and the file that run made. Each run deploys from its own copy of the deploy repository on the outer container's disk. A service that is still not healthy after a minute has its files read once and, half a minute later, is restarted once if it is still not healthy (a service with a small memory cap can starve on a cold file cache); the run records it, and it is the same rule for the original and the fault.
+How a run goes: the original is deployed and tested twice, then the fault once. For each, the target service runs its published image with the one changed file replaced (`layer_over_published`), or an image built from its repository by its own Dockerfile (`built_from_repository`); every other service runs its pinned image. A marker added to the function says whether it ran. Before the tests, the running container is checked to hold the image and the file that run made. Each run deploys from its own copy of the deploy repository on the outer container's disk. A service that is still not healthy after a minute has its files read once and, half a minute later, is restarted once if it is still not healthy (a service with a small memory cap can starve on a cold file cache). When the start itself gives up because a service another one waits for was not healthy in time, it is asked again, at most twice. The run records each of these, and the rule is the same for the original and the fault.
 
 How the deployment is isolated:
 

@@ -83,12 +83,15 @@ export function classifySystemFault(input: { original_1: SystemRunObservation; o
   for (const id of [...new Set([...ta.keys(), ...tb.keys()])].sort()) {
     const x = ta.get(id);
     const y = tb.get(id);
+    // A test whose result differs between the two original runs is unstable: it is left out and named, and the
+    // case is judged by the tests that are steady. This is read from the original runs only; nothing the fault
+    // run shows makes a test unstable, or brings a left-out test back.
     if (!x || !y) {
-      reasons.push(`the two original runs disagree: ${id} was reported in one and not in the other.`);
+      leftOut.push({ id, why: "unstable on the original: reported in one run and not in the other" });
       continue;
     }
     if (x.status !== y.status) {
-      reasons.push(`the two original runs disagree: ${id} ${x.status} in one and ${y.status} in the other.`);
+      leftOut.push({ id, why: `unstable on the original: ${x.status} in one run, ${y.status} in the other` });
       continue;
     }
     if (x.status === "passed") selected.push(id);
@@ -98,7 +101,8 @@ export function classifySystemFault(input: { original_1: SystemRunObservation; o
   for (const [run, which] of [[a, "original run 1"], [b, "original run 2"], [fault, "the fault run"]] as const) {
     if (run.marker_before_tests) reasons.push(`${which}: ${fn} had already run before the tests started, so the tests cannot be told apart from what else calls it.`);
   }
-  if (reasons.length === 0 && selected.length === 0) reasons.push("no test passed on the original in both runs: there is nothing to judge the fault by.");
+  // No test at all on the original: nothing ran, and nothing can be said.
+  if (reasons.length === 0 && ta.size === 0 && tb.size === 0) reasons.push("the original runs reported no test: there is nothing to judge the fault by.");
   reasons.push(...runProblems(fault, "the fault run"));
 
   const caughtBy: SystemVerdict["caught_by"] = [];
@@ -120,6 +124,9 @@ export function classifySystemFault(input: { original_1: SystemRunObservation; o
     return { outcome: "cant_tell", statement: `Can't tell whether the system tests protect ${fn}: ${all[0] ?? "the runs do not support a claim."}`, reasons: all, ...base, caught_by: [] };
   };
   if (reasons.length > 0) return cantTell();
+  // Tests ran on the original and none is steady and passing: nothing is left to judge by. That is "can't tell",
+  // and never a catch, whatever the left-out tests did on the fault.
+  if (selected.length === 0) return cantTell([`no test that is steady on the original is left to judge ${fn} by (${leftOut.length} left out).`]);
 
   if (caughtBy.length > 0) {
     // A test that fails at its assertion ran against the fault, whatever the marker says; a marker that says the
