@@ -1,6 +1,6 @@
 {
   "name": "@orangepro/orangepro-mcp",
-  "version": "0.2.64-demo.12",
+  "version": "0.2.64",
   "private": false,
   "description": "Catches behavior regressions after merge, before release. Local-first BYOK CLI + MCP (`opro`): evidence graph from a local checkout, runtime coverage, grounded tests, and targeted mutation proof. Metadata-only exports; no source upload; tests stay local.",
   "license": "MIT",

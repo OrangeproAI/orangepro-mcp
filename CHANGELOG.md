@@ -2,6 +2,19 @@
 
 Dates below are America/Los_Angeles (Pacific Time), converted from the npm publish timestamp (`npm view <package> time`) or from a cited GitHub release. This file covers `@orangepro/mcp-server` and `@orangepro/orangepro-mcp`. It includes only versions and dates that were verified, and it does not invent release notes. For versions that already have official notes in the repo or on GitHub, those notes are summarized or linked.
 
+## 0.2.64 — 2026-12-09
+
+Official notes: [docs/releases/0.2.64.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.64/docs/releases/0.2.64.md). GitHub release: [v0.2.64](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.64).
+
+From the official 0.2.64 notes:
+
+- A private app's functions count: in a package laid out for a file-based router, functions reached from the router's entry files are counted, judged by what their body does. Import aliases are followed, an export through a wrapper is an export, and a rendered element is a link for following a change.
+- `opro prove` fits more repositories: a TypeScript fault compiles for any return type, Jest starts the way the package's own script starts it, a TypeScript Jest config is kept, and the runner is found from a workspace root.
+- `opro prove --fault-edit` takes one exact edit, also inside a class's private member, credited to the public function that reaches it.
+- The Python proof handles any return type with a placeholder, and pytest's "DID NOT RAISE" counts as the test's own assertion failing (proof rule v6).
+- The README says what "Not proven" means for the selected test, and what AI drafting sends to the model provider you configured.
+- The first run after upgrading is a full run: analyzer v19, proof rule v6.
+
 ## 0.2.63 — 2026-12-04
 
 Official notes: [docs/releases/0.2.63.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.63/docs/releases/0.2.63.md). GitHub release: [v0.2.63](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.63).
