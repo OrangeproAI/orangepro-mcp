@@ -87,10 +87,10 @@ export interface SystemProbeDeps {
   runId?: () => string;
 }
 
-/** Help a deploy was given before its tests, the same in every run: a starved service's files read once, then at most one restart. */
+/** Help a deploy was given before its tests, the same in every run: a starved service's files read once, then at most one restart; the start itself asked again, at most twice. */
 export interface DeployAid {
   service: string;
-  action: "files_read_once" | "restarted_once";
+  action: "files_read_once" | "restarted_once" | "start_retried";
   after_seconds: number;
 }
 
@@ -567,14 +567,19 @@ export function opSystemProbe(root: string, opts: SystemProbeOptions, deps: Syst
       const copied = stage(`${run}-copy-deploy`, ["sh", "-c", `rm -rf ${work} && mkdir -p ${work} && cp -a ${deployDir} ${runDeploy} && touch ${work}/.stamp`], 300_000);
       if (copied.exitCode !== 0) problems.push("the deploy repository could not be copied inside the outer container.");
       const compose = ["compose", "-p", project, "--project-directory", runDeploy, ...runFiles(runDeploy), "-f", `${RUN_MOUNT}/runs/${run}/override.yml`];
-      const up = inner(`${run}-up`, [...compose, "up", "--detach", "--no-build", "--pull", "never", ...(profile.deploy.services ?? [])], profile.deploy.health_deadline_seconds * 1000);
+      const upArgs = [...compose, "up", "--detach", "--no-build", "--pull", "never", ...(profile.deploy.services ?? [])];
+      let up = inner(`${run}-up`, upArgs, profile.deploy.health_deadline_seconds * 1000);
+      // `up` gives up when a service another one waits for is not healthy in time. It is asked again, at most
+      // twice, after the slow service has been helped; the run records each retry.
+      let started = up.exitCode === 0;
+      let upAttempts = 1;
       let healthy = false;
       // A service with a small memory cap can starve while its own program file is read into a cold file cache,
       // and never become healthy. So a service still not healthy after a minute has its files read once from
       // outside its memory cap, and half a minute later, if it is still not healthy, is restarted once. Both are
       // recorded. It is the same for every run, original and fault, and happens before any test.
       const aids: DeployAid[] = [];
-      if (up.exitCode === 0) {
+      {
         const upAt = now();
         const deadline = upAt + profile.deploy.health_deadline_seconds * 1000;
         let readyOnce = false;
@@ -583,12 +588,12 @@ export function opSystemProbe(root: string, opts: SystemProbeOptions, deps: Syst
         while (now() < deadline && now() < sessionEnd) {
           const rows = parseComposePs(host.exec(outer!, ["docker", ...compose, "ps", "--all", "--format", "json"], 60_000).stdout);
           const ready = systemReady(rows, [profile.target.service]);
-          if (ready && readyOnce) {
+          if (started && ready && readyOnce) {
             healthy = true;
             break;
           }
-          readyOnce = ready;
-          if (!ready && now() - upAt >= 60_000) {
+          readyOnce = started && ready;
+          if (!ready && (now() - upAt >= 60_000 || !started)) {
             for (const row of rows.filter((r) => r.State === "running" && r.Health !== "" && r.Health !== "healthy")) {
               const cid = host.exec(outer!, ["docker", ...compose, "ps", "-q", row.Service], 60_000).stdout.trim().split("\n")[0] ?? "";
               if (!/^[0-9a-f]{12,64}$/.test(cid)) continue;
@@ -604,11 +609,20 @@ export function opSystemProbe(root: string, opts: SystemProbeOptions, deps: Syst
               }
             }
           }
+          if (!started) {
+            if (upAttempts >= 3) break;
+            sleep(15_000);
+            up = inner(`${run}-up-again-${upAttempts}`, upArgs, profile.deploy.health_deadline_seconds * 1000);
+            upAttempts++;
+            started = up.exitCode === 0;
+            aids.push({ service: "(system)", action: "start_retried", after_seconds: Math.round((now() - upAt) / 1000) });
+            continue;
+          }
           sleep(5000);
         }
       }
       inner(`${run}-ps-before`, [...compose, "ps", "--all", "--format", "json"], 60_000);
-      if (!healthy) problems.push(up.exitCode === 0 ? `not every service was healthy within ${profile.deploy.health_deadline_seconds} s.` : "the system did not start.");
+      if (!healthy) problems.push(started ? `not every service was healthy within ${profile.deploy.health_deadline_seconds} s.` : "the system did not start.");
 
       // The running target is the image that was made, holding the expected file.
       const state = (): { id: string; image: string; restarts: string; startedAt: string; running: string } | null => {

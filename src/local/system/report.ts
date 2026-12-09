@@ -47,7 +47,7 @@ export function renderSystemProbe(record: SystemRunRecord, verdict: SystemVerdic
     const skipped = run.tests.filter((test) => test.status === "skipped").length;
     lines.push(`  - ${name.replace("_", " ")}: ${passed} passed, ${failed} failed, ${skipped} skipped; healthy before the tests: ${run.healthy_before_tests ? "yes" : "no"}; function ran: ${run.marker_ran ? "yes" : run.marker_loaded ? "no" : "unknown"}; ${run.seconds} s.`);
   }
-  const aided = Object.entries(record.runs).flatMap(([name, run]) => (run.deploy_aids ?? []).map((aid) => `${name.replace("_", " ")}: ${aid.service} ${aid.action === "files_read_once" ? "had its files read once" : "was restarted once"} after ${aid.after_seconds} s`));
+  const aided = Object.entries(record.runs).flatMap(([name, run]) => (run.deploy_aids ?? []).map((aid) => `${name.replace("_", " ")}: ${aid.action === "start_retried" ? "the start was asked again" : `${aid.service} ${aid.action === "files_read_once" ? "had its files read once" : "was restarted once"}`} after ${aid.after_seconds} s`));
   if (aided.length > 0) lines.push(`Before the tests, a service that did not become healthy was helped (the same rule in every run): ${aided.join("; ")}.`);
   lines.push("");
   if (links) {

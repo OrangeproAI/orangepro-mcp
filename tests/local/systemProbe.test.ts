@@ -106,6 +106,24 @@ describe("system-probe: the four outcomes", () => {
     expect(result.verdict.outcome).toBe("ran_but_missed");
   });
 
+  it("a start that gives up on a slow service is asked again, at most twice, and the run records it", () => {
+    const standIn = makeStandIn();
+    standIn.profile.deploy.health_deadline_seconds = 300;
+    const once = makeWorld(standIn, { upFailures: 1 });
+    const result = probe(standIn, once).run();
+    expect(result.record.runs.original_1!.deploy_aids.map((aid) => aid.action)).toEqual(["start_retried"]);
+    expect(result.record.runs.original_1!.healthy_before_tests).toBe(true);
+    expect(result.verdict.outcome).toBe("ran_but_missed");
+    expect(result.lines.join("\n")).toContain("the start was asked again");
+    const other = makeStandIn();
+    other.profile.deploy.health_deadline_seconds = 300;
+    const never = makeWorld(other, { upFailures: 99 });
+    const failed = probe(other, never).run();
+    expect(failed.verdict.outcome).toBe("cant_tell");
+    expect(failed.record.runs.original_1!.problems.join(" ")).toContain("the system did not start");
+    expect(failed.record.runs.original_1!.deploy_aids.filter((aid) => aid.action === "start_retried")).toHaveLength(2);
+  });
+
   it("can't tell: the running target is not the image that was made (S11)", () => {
     const standIn = makeStandIn();
     const result = probe(standIn, makeWorld(standIn, { runningImage: "sha256:someother" })).run();
@@ -113,10 +131,15 @@ describe("system-probe: the four outcomes", () => {
     expect(result.verdict.reasons[0]).toContain("could not be shown to be the image that was made");
   });
 
-  it("can't tell: the two original runs disagree", () => {
+  it("a test the two original runs disagree on is left out as unstable; with no steady test left the case is can't tell, never caught", () => {
     const standIn = makeStandIn();
-    const world = makeWorld(standIn, { testRun: ({ run }) => ({ documents: [run === "original_2" ? failing("AssertionError", "flaky") : junit([{ suite: "checkout", name: "places an order" }])], functionRuns: true }) });
-    expect(probe(standIn, world).run().verdict.reasons.join(" ")).toContain("the two original runs disagree");
+    const world = makeWorld(standIn, { testRun: ({ run }) => ({ documents: [run === "original_2" || run === "fault" ? failing("AssertionError", "flaky") : junit([{ suite: "checkout", name: "places an order" }])], functionRuns: true }) });
+    const result = probe(standIn, world).run();
+    expect(result.verdict.outcome).toBe("cant_tell");
+    expect(result.verdict.reasons.join(" ")).toContain("no test that is steady on the original is left");
+    expect(result.verdict.caught_by).toEqual([]);
+    expect(result.verdict.left_out).toEqual([{ id: "cypress/e2e/checkout.cy.js › checkout › places an order", why: "unstable on the original: passed in one run, failed in the other" }]);
+    expect(result.lines.join("\n")).toContain("left out: cypress/e2e/checkout.cy.js › checkout › places an order (unstable on the original: passed in one run, failed in the other)");
   });
 
   it("can't tell: the tests did not end inside their time limit", () => {

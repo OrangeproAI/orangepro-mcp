@@ -248,15 +248,45 @@ describe("the verdict", () => {
     expect(v.left_out).toEqual([{ id: "b", why: "fails on the original" }]);
     const none = verdict({ tests: [test("a", "failed")] }, { tests: [test("a", "failed")] });
     expect(none.outcome).toBe("cant_tell");
-    expect(none.reasons.join(" ")).toContain("no test passed on the original");
+    expect(none.reasons.join(" ")).toContain("no test that is steady on the original is left");
+    const nothingRan = verdict({ tests: [] }, { tests: [] });
+    expect(nothingRan.outcome).toBe("cant_tell");
+    expect(nothingRan.reasons.join(" ")).toContain("the original runs reported no test");
   });
 
-  it("can't tell: an invalid run, disagreeing originals, a marker that was there before the tests, runs that are not alike", () => {
+  it("an unstable test is read from the original runs only, is listed, and never gives a catch", () => {
+    // b passes in one original and fails in the other: left out, and the case is judged by a alone.
+    const flaky = { tests: [test("a"), test("b", "failed")] };
+    const steady = verdict({}, {}, flaky);
+    expect(steady.outcome).toBe("ran_but_missed");
+    expect(steady.selected_tests).toEqual(["a"]);
+    expect(steady.left_out).toEqual([{ id: "b", why: "unstable on the original: passed in one run, failed in the other" }]);
+    // b failing at an assertion on the fault is not a catch: it was unstable before the fault.
+    const notCaught = verdict({ tests: [test("a"), test("b", "failed")] }, {}, flaky);
+    expect(notCaught.outcome).toBe("ran_but_missed");
+    expect(notCaught.caught_by).toEqual([]);
+    // a failing at an assertion on the fault is a catch, with b still listed.
+    const caught = verdict({ tests: [test("a", "failed"), test("b")] }, {}, flaky);
+    expect(caught.outcome).toBe("caught");
+    expect(caught.caught_by.map((t) => t.id)).toEqual(["a"]);
+    expect(caught.left_out.map((t) => t.id)).toEqual(["b"]);
+    // Reported in one original only, and skipped in one: unstable too.
+    expect(verdict({}, {}, { tests: [test("a")] }).left_out).toEqual([{ id: "b", why: "unstable on the original: reported in one run and not in the other" }]);
+    expect(verdict({}, {}, { tests: [test("a"), test("b", "skipped")] }).left_out[0]!.why).toBe("unstable on the original: passed in one run, skipped in the other");
+    // A test that is steady on the original and fails only on the fault is not unstable: the fault run names nobody unstable.
+    expect(verdict({ tests: [test("a"), test("b", "failed", false)] }).left_out).toEqual([]);
+    // Every test unstable: nothing steady is left, so "can't tell", never "caught".
+    const allFlaky = verdict({ tests: [test("a", "failed"), test("b", "failed")] }, { tests: [test("a"), test("b")] }, { tests: [test("a", "failed"), test("b", "failed")] });
+    expect(allFlaky.outcome).toBe("cant_tell");
+    expect(allFlaky.caught_by).toEqual([]);
+    expect(allFlaky.left_out).toHaveLength(2);
+  });
+
+  it("can't tell: an invalid run, originals that disagree on whether the function ran, a marker that was there before the tests, runs that are not alike", () => {
     for (const fault of [{ image_checked: false }, { healthy_before_tests: false }, { target_stable: false }, { tests_ended: false }, { report_problems: ["x"] }, { marker_before_tests: true }, { tests: [test("a")] }, { tests: [test("a"), test("b", "skipped")] }, { marker_ran: false }, { marker_ran: false, marker_loaded: false }] as Array<Partial<SystemRunObservation>>) {
       expect(verdict(fault).outcome, JSON.stringify(fault)).toBe("cant_tell");
     }
     expect(verdict({}, { marker_ran: true }, { marker_ran: false }).outcome).toBe("cant_tell");
-    expect(verdict({}, {}, { tests: [test("a"), test("b", "failed")] }).outcome).toBe("cant_tell");
     expect(verdict({}, { healthy_before_tests: false }).outcome).toBe("cant_tell");
     expect(verdict({ marker_ran: true }, { marker_ran: false }).outcome).toBe("cant_tell");
     expect(verdict({ marker_ran: false, tests: [test("a", "failed"), test("b")] }, {}).outcome).toBe("cant_tell");
