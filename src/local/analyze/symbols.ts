@@ -6,6 +6,7 @@ import {
   isDocumentedPrivate,
   parseErrorCount,
   topFunctionBindings,
+  wrappedExportNames,
   type ExistingSymbol,
   type ExportShape,
   type ExportShapeResult,
@@ -70,6 +71,12 @@ export interface ExtractedSymbol {
    * not call it.
    */
   unbound_name?: boolean;
+  /**
+   * TS/JS only, on a `local_helper`: the names the file exports it under through a wrapper call
+   * (`export const X = wrap(Impl)` gives `Impl` the name `X`). The helper stays a helper unless the
+   * analyzer finds its file reached from a private app's entry files.
+   */
+  wrapped_as?: string[];
 }
 
 export const MAX_SYMBOLS_PER_FILE = 1000;
@@ -259,6 +266,7 @@ interface TsJsSymbol {
   own_name_exported?: boolean;
   /** Every record of the name came from an export key, none from a declaration. */
   unbound_name?: boolean;
+  wrapped_as?: string[];
 }
 
 interface TsJsExtraction {
@@ -648,17 +656,19 @@ function collectTsJsExports(content: string, opts: { helpers?: boolean } = {}): 
   // Only for the graph: asking what a file exports never returns them.
   // A name the export rules refused (it also names an exported member) stays out: its id would be ambiguous.
   const refusedNames = new Set(notSupported.map((entry) => entry.name));
+  const wrapped = opts.helpers ? wrappedExportNames(sf) : new Map<string, string[]>();
+  const wrappedAs = (name: string): { wrapped_as?: string[] } => (wrapped.has(name) ? { wrapped_as: [...wrapped.get(name)!] } : {});
   for (const stmt of opts.helpers ? sf.statements : []) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && !hasExportModifier(stmt) && !acc.has(stmt.name.text) && !refusedNames.has(stmt.name.text)) {
       const traits = traitsOf({ sf, anchor: stmt, fn: stmt });
-      acc.set(stmt.name.text, { kind: "function", callable: false, ...nodeLines(sf, stmt), seen_by: "local_helper", ...(traits ? { traits } : {}), site: { sf, anchor: stmt, fn: stmt } });
+      acc.set(stmt.name.text, { kind: "function", callable: false, ...nodeLines(sf, stmt), seen_by: "local_helper", ...wrappedAs(stmt.name.text), ...(traits ? { traits } : {}), site: { sf, anchor: stmt, fn: stmt } });
     } else if (ts.isVariableStatement(stmt) && !hasExportModifier(stmt)) {
       for (const d of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(d.name) || !d.initializer || acc.has(d.name.text) || refusedNames.has(d.name.text)) continue;
         const init = unwrapInitializer(d.initializer);
         if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) continue;
         const traits = traitsOf({ sf, anchor: stmt, fn: init });
-        acc.set(d.name.text, { kind: "const", callable: true, ...nodeLines(sf, d), seen_by: "local_helper", ...(traits ? { traits } : {}), site: { sf, anchor: stmt, fn: init } });
+        acc.set(d.name.text, { kind: "const", callable: true, ...nodeLines(sf, d), seen_by: "local_helper", ...wrappedAs(d.name.text), ...(traits ? { traits } : {}), site: { sf, anchor: stmt, fn: init } });
       }
     }
   }
@@ -687,7 +697,8 @@ function tsJsExtras(sym: TsJsSymbol): Partial<ExtractedSymbol> {
     ...(sym.traits?.trivial_body ? { trivial_body: sym.traits.trivial_body } : {}),
     ...(sym.traits?.pass_through ? { pass_through: sym.traits.pass_through } : {}),
     ...(sym.own_name_exported === false ? { own_name_exported: false } : {}),
-    ...(sym.unbound_name ? { unbound_name: true } : {})
+    ...(sym.unbound_name ? { unbound_name: true } : {}),
+    ...(sym.wrapped_as?.length ? { wrapped_as: sym.wrapped_as } : {})
   };
 }
 

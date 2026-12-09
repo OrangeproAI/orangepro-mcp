@@ -289,6 +289,28 @@ Anything that computes, compares or decides counts; when it is unclear, it count
 is not counted stays in the graph with `denominator_reason_code` `trivial_body` or
 `documented_private`. Functions that were already counted are never re-judged.
 
+A private app (`"private": true`) has no entry file, so it is read from where its router
+starts. Under a folder named `app`, `pages` or `routes` (at the package root or under `src/`),
+a file that default-exports a function or class, or exports an HTTP method handler (`GET`,
+`POST`, …), is an entry file; so is a root `middleware` file that exports a function. No
+framework is named: the rule reads the folder and what the file exports. Every file those
+entries reach through run-time imports, within the package, is public under the same checks
+as above, and a reached function is marked `behavior_surface: "app_reach"`. This walk, and the
+library one, follow an import alias declared in `tsconfig` (`paths`, `baseUrl`) as well as a
+relative path. Three more readings apply there:
+
+- **An export through a wrapper is an export.** In a reached file, a module-level function
+  exported only as `export const X = wrap(Impl)` (or `const X = wrap(Impl); export { X }`) is
+  seen under its own name (`seen_by: "wrapped_export"`). The call must be handed exactly one name.
+- **A component that only hands its props on is a trivial body** when app reach alone would
+  count it: its body returns one JSX element built from fixed values and what it was given. A
+  condition, a default, a computed value, a callback written in place, or any other statement
+  makes it a function that decides something. A function counted by its name, its path, an
+  entry file or a library's reach keeps its count.
+- **Rendering is a link for following a change.** `<Name />` in a function's body is recorded
+  as a `RENDERS` link to the function `Name` resolves to. `opro changed-targets` follows it as
+  it follows a call. It is never scored, never test evidence, and flows do not follow it.
+
 Shapes the analyzer recognises but does not map are listed, per file, under
 `analysis.not_supported` in `graph.json` (for example a getter set up through a helper
 function that does more than define it, a property whose name is built at run time, a function attached to an exported

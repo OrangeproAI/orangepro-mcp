@@ -203,7 +203,7 @@ opro prove-loop --target-symbol 'sym:src/orders.service.ts#OrdersService.cancel'
   --test src/orders.service.spec.ts --replacement 'return null;'
 ```
 - **Proven:** the test passes on the original code and fails at its own assertion on the broken copy. The oracle then says `proven: true`. The ledger stores that attempt as `reproven`, including the first time, and the traceability row says Reproven (this run).
-- **Not proven:** the test still passes on the broken copy, so it doesn't protect that function. That's a finding too.
+- **Not proven:** the selected test still passes on the broken copy, so it didn't catch this specific change. That's a finding too.
 - **Unrunnable:** setup failed. This is never counted either way.
 
 ### Arguments for `orangepro_prove`
@@ -319,7 +319,7 @@ Optional. Put it in `.orangepro/config.json` in the repository, or in `~/.orange
 ---
 
 ## Privacy and network use
-- **Nothing about your code or your runs is sent anywhere.** There is no usage telemetry.
+- **Mapping, ranking and proof run locally, and there is no usage telemetry.** If you turn on AI drafting, the relevant function, file and test context goes directly from your machine to the model provider you configured.
 - **Source is read in-process** and never stored or uploaded. Reports and the evidence graph contain metadata, not your source.
 - **Your source files are never edited.** Proofs run in an isolated copy.
 - **Model calls happen only if you configure a key,** and they go directly from your machine to the provider you chose. Keys, the provider, its endpoint and the model are read only from your shell environment, or from the `env` block of your MCP client's config. OrangePro reads no `.env` file, so a repository you scan cannot choose where your key is sent, and OrangePro never writes keys anywhere. `opro setup` saves only the provider and model name.

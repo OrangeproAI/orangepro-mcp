@@ -164,7 +164,7 @@ type ProofReviewStatus = Exclude<ReviewStatus, "ai_suggested">;
 type PackGraphEdge = GraphEdge & { evidence_strength: "hard" | "reviewed" };
 
 function isPackRelationshipEdge(edge: GraphEdge): edge is PackGraphEdge {
-  return edge.relationship_type !== "IMPORTS" && edge.relationship_type !== "HELPER_CALLS" && edge.evidence_strength !== "framework-derived";
+  return edge.relationship_type !== "IMPORTS" && edge.relationship_type !== "HELPER_CALLS" && edge.relationship_type !== "RENDERS" && edge.evidence_strength !== "framework-derived";
 }
 
 function proofReviewStatus(status: ReviewStatus): ProofReviewStatus {

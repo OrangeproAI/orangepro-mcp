@@ -22,7 +22,11 @@
 import ts from "typescript";
 import { findExportShapes, parseErrorCount, type ExistingSymbol, type ExportShape } from "./exportShapes.js";
 
-export type CallVia = "free" | "this" | "static" | "injected";
+/**
+ * `render`: `<Name … />` written in the caller's body. Not a call the caller makes itself, so it is kept
+ * apart from the others: it is read only to follow a change to the functions that render it.
+ */
+export type CallVia = "free" | "this" | "static" | "injected" | "render";
 
 /**
  * Functions an export shape made visible that take caller identity: a member
@@ -366,6 +370,9 @@ export function extractCalls(content: string, tsx: boolean, shapeCallers?: Shape
     tsx ? ts.ScriptKind.TSX : ts.ScriptKind.TS
   );
   const out: RawCall[] = [];
+  // Kept apart so that renders never use up the call limit of a file.
+  const renders: RawCall[] = [];
+  const seenRenders = new Set<string>();
   let capped = false;
   const injectedFieldsByClass = collectInjectedFieldsByClass(sf);
   const moduleCollections = moduleCollectionBindings(sf);
@@ -525,10 +532,19 @@ export function extractCalls(content: string, tsx: boolean, shapeCallers?: Shape
       }
     }
     if (caller && ts.isCallExpression(node)) recordCall(node, caller, shadowed, thisExact);
+    // JSX: a tag that starts with a capital letter names a binding in scope (a lower-case tag is an HTML element).
+    if (caller && (ts.isJsxSelfClosingElement(node) || ts.isJsxOpeningElement(node)) && ts.isIdentifier(node.tagName)) {
+      const tag = node.tagName.text;
+      const key = `${caller}\u0000${tag}`;
+      if (/^[A-Z]/.test(tag) && !shadowed.has(tag) && !exportOnly.has(tag) && !seenRenders.has(key) && renders.length < MAX_CALLS_PER_FILE) {
+        seenRenders.add(key);
+        renders.push({ caller, callee: tag, via: "render" });
+      }
+    }
     ts.forEachChild(node, (c) => walk(c, caller, shadowed, thisExact, topLevel));
   };
 
   const EMPTY: ReadonlySet<string> = new Set();
   ts.forEachChild(sf, (c) => walk(c, null, EMPTY, false, true));
-  return out;
+  return renders.length > 0 ? [...out, ...renders] : out;
 }
