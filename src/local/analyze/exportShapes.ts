@@ -22,7 +22,12 @@ export type SeenBy =
   /** A getter on the exported object, from `defineProperty(X, "name", { get })`, directly or through a helper whose body is just that. */
   | "exported_object_getter"
   /** A module-level function no export reaches: in the graph to follow a change, never counted. */
-  | "local_helper";
+  | "local_helper"
+  /**
+   * A module-level function exported only through a wrapper call (`export const X = wrap(Impl)`).
+   * Set by the analyzer, and only where a private app's entry files reach the file.
+   */
+  | "wrapped_export";
 
 export type ShapeForm = "export_list" | "prototype" | "member" | "literal_inline" | "literal_reference" | "unnamed_default";
 
@@ -49,7 +54,8 @@ export interface NotSupportedEntry {
   end_line: number;
 }
 
-export type TrivialBody = "empty" | "stored_value" | "stores_parameter";
+/** `hands_props_on`: the body only returns one JSX element built from fixed values and what the function was given. */
+export type TrivialBody = "empty" | "stored_value" | "stores_parameter" | "hands_props_on";
 
 export interface PassThrough {
   via: "free" | "this";
@@ -1217,6 +1223,7 @@ export function bodyTraits(fn: FunctionLikeNode, topFunctionNames: ReadonlySet<s
   if (!ts.isArrowFunction(fn) && fn.asteriskToken) return {};
   // Nothing to observe, whatever the parameters look like.
   if (ts.isBlock(fn.body) && fn.body.statements.length === 0) return { trivial_body: "empty" };
+  if (handsPropsOn(fn)) return { trivial_body: "hands_props_on" };
   const params: string[] = [];
   for (const p of fn.parameters) {
     // A default, destructured or rest parameter is already a decision about the input.
@@ -1266,6 +1273,125 @@ export function bodyTraits(fn: FunctionLikeNode, topFunctionNames: ReadonlySet<s
     return { pass_through: { via: "this", callee: callee.name.text } };
   }
   return {};
+}
+
+/** A fixed value, a stored value, or a call handed only those (a class-name joiner): nothing is decided. */
+function isInertValue(e: ts.Expression, depth = 0): boolean {
+  const cur = stripWrappers(e);
+  if (ts.isStringLiteralLike(cur) || ts.isNumericLiteral(cur) || cur.kind === ts.SyntaxKind.TrueKeyword || cur.kind === ts.SyntaxKind.FalseKeyword || cur.kind === ts.SyntaxKind.NullKeyword) return true;
+  if (isStoredValue(cur)) return true;
+  if (ts.isCallExpression(cur) && !cur.questionDotToken && depth < 3) {
+    return isStoredValue(cur.expression) && cur.arguments.every((a) => !ts.isSpreadElement(a) && isInertValue(a, depth + 1));
+  }
+  return false;
+}
+
+function isInertJsx(node: ts.Expression, depth = 0): boolean {
+  const cur = stripWrappers(node);
+  if (depth > 6) return false;
+  const attributesInert = (attrs: ts.JsxAttributes): boolean =>
+    attrs.properties.every((p) => {
+      if (ts.isJsxSpreadAttribute(p)) return isStoredValue(p.expression);
+      const init = p.initializer;
+      if (!init) return true;
+      if (ts.isStringLiteral(init)) return true;
+      if (ts.isJsxExpression(init)) return !!init.expression && !init.dotDotDotToken && isInertValue(init.expression);
+      return false;
+    });
+  if (ts.isJsxSelfClosingElement(cur)) return attributesInert(cur.attributes);
+  if (ts.isJsxElement(cur)) {
+    if (!attributesInert(cur.openingElement.attributes)) return false;
+    return cur.children.every((child) => {
+      if (ts.isJsxText(child)) return true;
+      if (ts.isJsxExpression(child)) return !child.expression || (!child.dotDotDotToken && isStoredValue(child.expression));
+      if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child)) return isInertJsx(child, depth + 1);
+      return false;
+    });
+  }
+  return false;
+}
+
+/**
+ * A component that only hands on what it was given: its body is one `return <Element … />` (or an
+ * arrow with that as its expression), and every attribute and child is a fixed value, a stored value,
+ * a spread of one, or a call handed only those. A condition, a computed value, a callback written in
+ * place, a hook call or any other statement makes it a function that decides something.
+ */
+function handsPropsOn(fn: FunctionLikeNode): boolean {
+  if (!fn.body) return false;
+  let returned: ts.Expression | undefined;
+  if (ts.isBlock(fn.body)) {
+    const [only] = fn.body.statements;
+    if (fn.body.statements.length !== 1 || !ts.isReturnStatement(only) || !only.expression) return false;
+    returned = only.expression;
+  } else {
+    returned = fn.body;
+  }
+  const value = stripWrappers(returned);
+  if (!ts.isJsxElement(value) && !ts.isJsxSelfClosingElement(value)) return false;
+  // A default value in the parameter list is already a decision about the input.
+  const decides = (name: ts.BindingName, initializer: ts.Expression | undefined): boolean => {
+    if (initializer) return true;
+    if (ts.isIdentifier(name)) return false;
+    return name.elements.some((el) => !ts.isOmittedExpression(el) && decides(el.name, el.initializer));
+  };
+  if (fn.parameters.some((p) => decides(p.name, p.initializer))) return false;
+  return isInertJsx(value);
+}
+
+/**
+ * Module-level functions exported only through a wrapper call, by local name, with the names they are
+ * exported under: `export const X = wrap(Impl)`, `const X = wrap(Impl); export { X }` (or `as Y`, or
+ * `export default X`). The call, or calls inside its arguments, must name exactly one identifier
+ * argument; whether that identifier is a module-level function is the caller's check. By syntax only:
+ * no list of wrapper names.
+ */
+export function wrappedExportNames(sf: ts.SourceFile): Map<string, string[]> {
+  const wrappedBy = new Map<string, string>(); // const name -> the one identifier its wrapper call is handed
+  const exportedConsts = new Set<string>();
+  const subject = (init: ts.Expression): string | null => {
+    const top = stripWrappers(init);
+    if (!ts.isCallExpression(top)) return null;
+    const found = new Set<string>();
+    const visit = (call: ts.CallExpression, depth: number): void => {
+      if (ts.isCallExpression(stripWrappers(call.expression)) && depth < 4) visit(stripWrappers(call.expression) as ts.CallExpression, depth + 1);
+      for (const arg of call.arguments) {
+        const a = stripWrappers(arg);
+        if (ts.isIdentifier(a)) found.add(a.text);
+        else if (ts.isCallExpression(a) && depth < 4) visit(a, depth + 1);
+      }
+    };
+    visit(top, 0);
+    return found.size === 1 ? [...found][0] : null;
+  };
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const d of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+      const local = subject(d.initializer);
+      if (!local || local === d.name.text) continue;
+      wrappedBy.set(d.name.text, local);
+      if (hasModifier(stmt, ts.SyntaxKind.ExportKeyword)) exportedConsts.add(d.name.text);
+    }
+  }
+  const out = new Map<string, string[]>();
+  const add = (constName: string, exportedAs: string): void => {
+    const local = wrappedBy.get(constName);
+    if (!local) return;
+    const names = out.get(local) ?? [];
+    if (!names.includes(exportedAs)) names.push(exportedAs);
+    out.set(local, names);
+  };
+  for (const name of exportedConsts) add(name, name);
+  for (const stmt of sf.statements) {
+    if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && !stmt.isTypeOnly && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) if (!el.isTypeOnly) add((el.propertyName ?? el.name).text, el.name.text);
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      const e = stripWrappers(stmt.expression);
+      if (ts.isIdentifier(e)) add(e.text, "default");
+    }
+  }
+  return out;
 }
 
 /** Names of the file's top-level function bindings (declarations and `const f = fn`). */

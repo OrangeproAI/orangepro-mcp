@@ -76,14 +76,14 @@ describe("artifact identity", () => {
     expect(comparisonCompatibility(null, base)).toBe("provenance_incomplete");
   });
 
-  it("pins analyzer v18, targeted-mutation oracle v5, and the stable-population ORS identity", () => {
+  it("pins analyzer v19, targeted-mutation oracle v5, and the stable-population ORS identity", () => {
     const identity = buildArtifactIdentity(graph({ "src/a.ts": { hash: "sha256:a", size: 1, kind: "code" } }), inputs);
 
-    expect(ANALYZER_VERSION).toBe("orangepro.analyzer.v18");
+    expect(ANALYZER_VERSION).toBe("orangepro.analyzer.v19");
     expect(PROOF_ORACLE_VERSION).toBe("orangepro.targeted_mutation_oracle.v6");
     expect(ORS_VERSION).toBe("orangepro.ors.stable_population.v3");
     expect(identity).toMatchObject({
-      analyzer_version: "orangepro.analyzer.v18",
+      analyzer_version: "orangepro.analyzer.v19",
       oracle_version: "orangepro.targeted_mutation_oracle.v6",
       ors_version: "orangepro.ors.stable_population.v3"
     });

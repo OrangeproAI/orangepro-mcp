@@ -1128,9 +1128,10 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
   };
 
   // ---- Following a helper: hard CALLS links backwards, two steps at most ----
+  // A function that renders a component (`<Name />`) uses it as a caller does.
   const callersOf = new Map<string, Set<string>>();
   for (const edge of graph.edges) {
-    if ((edge.relationship_type !== "CALLS" && edge.relationship_type !== "HELPER_CALLS") || edge.evidence_strength !== "hard") continue;
+    if ((edge.relationship_type !== "CALLS" && edge.relationship_type !== "HELPER_CALLS" && edge.relationship_type !== "RENDERS") || edge.evidence_strength !== "hard") continue;
     const set = callersOf.get(edge.to_external_id) ?? new Set<string>();
     set.add(edge.from_external_id);
     callersOf.set(edge.to_external_id, set);

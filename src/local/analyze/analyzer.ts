@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import { CandidateEdge, ConfirmationPartial, GraphEdge, GraphNode, LocalGraph, LOCAL_GRAPH_SCHEMA_VERSION, ManifestFileEntry, Provenance, SourceScope } from "../graph/ontology.js";
@@ -10,7 +10,7 @@ import { loadIgnore, walkFilesWithMeta } from "../util/walk.js";
 import { AnalyzeFragment } from "../types.js";
 import { buildImportGraph, wholeModuleExportName, WHOLE_MODULE_EXPORT, type GateMetrics } from "../resolve/importGraph.js";
 import { walkBarrel } from "../resolve/barrelWalker.js";
-import { resetResolverCaches } from "../resolve/resolver.js";
+import { resetResolverCaches, resolveImport } from "../resolve/resolver.js";
 import { resetExportIndexCache } from "../resolve/exportIndex.js";
 import { builtInRankExclusion, importRankExclusion } from "../score/rankEligibility.js";
 import {
@@ -133,6 +133,7 @@ interface ExportGate {
 }
 
 const LIBRARY_REACH_REASON = "Callable export reached through imports from a library package's public entry — countable library behavior.";
+const APP_REACH_REASON = "Callable export reached through imports from a private app's router entry files — countable app behavior.";
 
 function handlerSymbolCandidates(contract: BehaviorContract): string[] {
   if (!contract.handler) return [];
@@ -256,6 +257,13 @@ interface PublicEntryPaths {
    * libraries; an app's entry widens nothing.
    */
   reached: Set<string>;
+  /**
+   * Files a private package's router entry files reach through run-time imports, within that package.
+   * The entry files are recognised by folder layout and export shape (see `routerEntryFiles`).
+   */
+  appReached: Set<string>;
+  /** Those router entry files. */
+  appEntries: Set<string>;
   /** Public entry modules, including files handed out as `exports.name = require("./x")`. */
   entries: Set<string>;
   /** The same set without that CommonJS property rule — what 0.2.58 treats as public. */
@@ -299,6 +307,7 @@ function packagePublicEntryPaths(root: string, relPaths: string[]): PublicEntryP
   };
 
   const librarySeeds: Array<{ file: string; packageDir: string }> = [];
+  const appSeeds: Array<{ file: string; packageDir: string }> = [];
   for (const manifestPath of [...normalizedPaths].sort()) {
     if (path.posix.basename(manifestPath) !== "package.json") continue;
     const packageDir = path.posix.dirname(manifestPath) === "." ? "" : path.posix.dirname(manifestPath);
@@ -307,6 +316,7 @@ function packagePublicEntryPaths(root: string, relPaths: string[]): PublicEntryP
     try {
       const manifest = JSON.parse(readFileSync(path.join(root, manifestPath), "utf8")) as Record<string, unknown>;
       library = manifest.private !== true;
+      if (!library) for (const file of routerEntryFiles(root, normalizedPaths, packageDir)) appSeeds.push({ file, packageDir });
       const targets: string[] = [];
       for (const field of ["exports", "main", "module", "browser"]) collectTargets(manifest[field], targets);
       for (const target of targets) addCandidate(packageDir, target);
@@ -391,11 +401,74 @@ function packagePublicEntryPaths(root: string, relPaths: string[]): PublicEntryP
     return entries;
   };
   const baseline = follow(false);
-  return { entries: follow(true), baseline, notFollowed, reached: libraryReach(root, normalizedPaths, librarySeeds, extensions) };
+  return {
+    entries: follow(true),
+    baseline,
+    notFollowed,
+    reached: libraryReach(root, normalizedPaths, librarySeeds, extensions),
+    appReached: libraryReach(root, normalizedPaths, appSeeds, extensions),
+    appEntries: new Set(appSeeds.map((seed) => seed.file))
+  };
 }
 
-/** Relative module specifiers a file loads at run time: imports, re-exports, `require`, `import()`. Type-only ones are skipped. */
-function runtimeRelativeSpecifiers(source: ts.SourceFile): string[] {
+const ROUTER_ENTRY_PATH_RE = /^(?:src\/)?(?:app|pages|routes)\/.+\.[cm]?[jt]sx?$/;
+const ROUTER_MIDDLEWARE_PATH_RE = /^(?:src\/)?middleware\.[cm]?[jt]s$/;
+const ROUTER_NON_ENTRY_RE = /\.d\.[cm]?ts$|\.(?:test|spec|stories)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\//;
+const HTTP_METHOD_EXPORT_RE = /^(?:GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD|ALL)$/;
+
+/**
+ * The files a file-based router starts from, in one private package: under a folder named `app`,
+ * `pages` or `routes` (at the package root or under `src/`), a file that default-exports a function
+ * or class (a page, a layout) or exports an HTTP method handler; and a root `middleware` file that
+ * exports a function. Decided by where the file is and what it exports: no framework is named.
+ */
+function routerEntryFiles(root: string, paths: ReadonlySet<string>, packageDir: string): string[] {
+  const out: string[] = [];
+  const prefix = packageDir ? `${packageDir}/` : "";
+  for (const file of [...paths].sort()) {
+    if (!file.startsWith(prefix)) continue;
+    const local = file.slice(prefix.length);
+    const middleware = ROUTER_MIDDLEWARE_PATH_RE.test(local);
+    if ((!middleware && !ROUTER_ENTRY_PATH_RE.test(local)) || ROUTER_NON_ENTRY_RE.test(local)) continue;
+    let source: ts.SourceFile;
+    try {
+      source = ts.createSourceFile(file, readFileSync(path.join(root, file), "utf8"), ts.ScriptTarget.Latest, false, ts.ScriptKind.TSX);
+    } catch {
+      continue;
+    }
+    if (exportsRouterEntry(source, middleware)) out.push(file);
+  }
+  return out;
+}
+
+function exportsRouterEntry(source: ts.SourceFile, anyExportedFunction: boolean): boolean {
+  const exported = (node: ts.Node, kind: ts.SyntaxKind): boolean =>
+    (ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined)?.some((m) => m.kind === kind) ?? false;
+  for (const stmt of source.statements) {
+    if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) {
+      if (!exported(stmt, ts.SyntaxKind.ExportKeyword)) continue;
+      if (exported(stmt, ts.SyntaxKind.DefaultKeyword)) return true;
+      if (ts.isFunctionDeclaration(stmt) && stmt.name && (anyExportedFunction || HTTP_METHOD_EXPORT_RE.test(stmt.name.text))) return true;
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals) {
+      // `export default Page`, `export default wrap(Page)`, `export default () => …`
+      const e = stmt.expression;
+      if (ts.isIdentifier(e) || ts.isCallExpression(e) || ts.isArrowFunction(e) || ts.isFunctionExpression(e) || ts.isClassExpression(e)) return true;
+    } else if (ts.isVariableStatement(stmt) && exported(stmt, ts.SyntaxKind.ExportKeyword)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+        const fn = ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer);
+        if (HTTP_METHOD_EXPORT_RE.test(d.name.text) || (anyExportedFunction && fn)) return true;
+      }
+    } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      // `export { handler as GET }`, `export { Page as default }`
+      for (const el of stmt.exportClause.elements) if (!el.isTypeOnly && (el.name.text === "default" || HTTP_METHOD_EXPORT_RE.test(el.name.text))) return true;
+    }
+  }
+  return false;
+}
+
+/** Module specifiers a file loads at run time: imports, re-exports, `require`, `import()`. Type-only ones are skipped. */
+function runtimeSpecifiers(source: ts.SourceFile): string[] {
   const out: string[] = [];
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node)) {
@@ -418,10 +491,14 @@ function runtimeRelativeSpecifiers(source: ts.SourceFile): string[] {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return out.filter((spec) => spec.startsWith("."));
+  return out;
 }
 
-/** Every file a library package's entry reaches through relative run-time imports, kept inside that package. */
+/**
+ * Every file a package's entry files reach through run-time imports, kept inside that package. A relative
+ * specifier is joined to the importing file; any other is asked of the import resolver, so an alias
+ * declared in the package's `tsconfig` (`paths`, `baseUrl`) is followed and an installed package is not.
+ */
 function libraryReach(
   root: string,
   paths: ReadonlySet<string>,
@@ -444,16 +521,46 @@ function libraryReach(
     } catch {
       continue;
     }
-    for (const spec of runtimeRelativeSpecifiers(source)) {
-      const base = path.posix.normalize(path.posix.join(path.posix.dirname(item.file), spec.split(/[?#]/, 1)[0]));
-      if (base === ".." || base.startsWith("../")) continue;
-      const withoutExt = base.replace(RUNTIME_SOURCE_EXT_RE, "");
-      const candidates = [base, ...extensions.map((e) => `${withoutExt}${e}`), ...extensions.map((e) => `${base}/index${e}`)];
-      const hit = candidates.find((candidate) => paths.has(candidate) && RUNTIME_SOURCE_EXT_RE.test(candidate));
+    for (const spec of runtimeSpecifiers(source)) {
+      let hit: string | undefined;
+      if (spec.startsWith(".")) {
+        const base = path.posix.normalize(path.posix.join(path.posix.dirname(item.file), spec.split(/[?#]/, 1)[0]));
+        if (base === ".." || base.startsWith("../")) continue;
+        const withoutExt = base.replace(RUNTIME_SOURCE_EXT_RE, "");
+        const candidates = [base, ...extensions.map((e) => `${withoutExt}${e}`), ...extensions.map((e) => `${base}/index${e}`)];
+        hit = candidates.find((candidate) => paths.has(candidate) && RUNTIME_SOURCE_EXT_RE.test(candidate));
+      } else {
+        hit = resolveAliasedSpecifier(root, paths, spec, item.file);
+      }
       if (hit && inside(hit, item.packageDir)) queue.push({ file: hit, packageDir: item.packageDir });
     }
   }
   return reached;
+}
+
+/** A non-relative specifier that the import resolver places in a scanned source file of this checkout, or undefined. */
+function resolveAliasedSpecifier(root: string, paths: ReadonlySet<string>, spec: string, fromFile: string): string | undefined {
+  if (spec.startsWith("node:")) return undefined;
+  let resolved: ReturnType<typeof resolveImport>;
+  try {
+    resolved = resolveImport(spec, path.join(root, fromFile));
+  } catch {
+    return undefined;
+  }
+  if (!resolved.resolvedFileName || resolved.isExternal) return undefined;
+  for (const base of new Set([root, realRootOf(root)])) {
+    const rel = path.relative(base, resolved.resolvedFileName).split(path.sep).join("/");
+    if (!rel.startsWith("../") && paths.has(rel) && RUNTIME_SOURCE_EXT_RE.test(rel) && !/\.d\.[cm]?ts$/.test(rel)) return rel;
+  }
+  return undefined;
+}
+
+function realRootOf(root: string): string {
+  try {
+    return realpathSync(root);
+  } catch {
+    return root;
+  }
 }
 
 const FLOW_LINK_STOPWORDS = new Set([
@@ -733,6 +840,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
   const literalKeysByFile = new Map<string, Map<string, string>>();
   const memberAliasesByFile = new Map<string, Map<string, string>>();
   const exportAliasesByFile = new Map<string, Map<string, string>>();
+  /** Per file: the name a wrapper call exports under -> the module-level function it was handed. */
+  const wrappedExportsByFile = new Map<string, Map<string, string>>();
   /** The symbol a file hands out as its whole module (`module.exports = name`), for `var x = require("./file")` calls. */
   const wholeModuleExportByFile = new Map<string, string>();
   const notSupportedByFile = new Map<string, NotSupportedEntry[]>();
@@ -1137,9 +1246,31 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
         warnings.push(`Symbol extraction cap (${maxSymbols}) reached; some code symbols omitted. Raise ORANGEPRO_MAX_SYMBOLS to include them.`);
       }
       if (content && symbolCount < maxSymbols) {
-        const extraction = opts.parseCache
+        const extracted = opts.parseCache
           ? opts.parseCache.symbols(file.hash, `${language}#${extractionBackend(language)}`, () => extractFileSymbols(content, language))
           : extractFileSymbols(content, language);
+        // In a file a private app's entry files reach, a module-level function exported only through a
+        // wrapper call (`export const X = wrap(Impl)`) is an export. A copy: the cached record is per
+        // file content and must not carry a decision that depends on the rest of the package.
+        const promoteWrapped = publicEntries.appReached.has(file.relPath) && extracted.symbols.some((sym) => sym.seen_by === "local_helper" && sym.wrapped_as?.length);
+        const extraction = promoteWrapped
+          ? {
+              ...extracted,
+              symbols: extracted.symbols.map((sym) =>
+                sym.seen_by === "local_helper" && sym.wrapped_as?.length
+                  ? { ...sym, seen_by: "wrapped_export" as const, shape_form: "export_list" as const, own_name_exported: false }
+                  : sym
+              )
+            }
+          : extracted;
+        if (promoteWrapped) {
+          const byExportedName = new Map<string, string>();
+          for (const sym of extraction.symbols) {
+            if (sym.seen_by !== "wrapped_export") continue;
+            for (const exportedAs of sym.wrapped_as ?? []) if (!byExportedName.has(exportedAs)) byExportedName.set(exportedAs, sym.name);
+          }
+          wrappedExportsByFile.set(file.relPath, byExportedName);
+        }
         const cliEntries = language === "typescript" || language === "javascript" ? cliEntrySymbols(content) : new Map<string, CliFramework>();
         if (extraction.truncated) symbolFilesTruncated++;
         const isTsJs = language === "typescript" || language === "javascript";
@@ -1205,13 +1336,19 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
               : ((sym.aliases ?? []).map((alias) => behaviorSurfaceReason(file.relPath, alias, sym.member_of)).find((reason) => reason !== null) ?? null);
             const surfaceReason = base.surfaceReason ?? aliasReason;
             const publicApiEntry = !base.surfaceExclusionReason && publicEntryFiles.has(file.relPath);
-            const reached = publicEntries.reached.has(file.relPath) && !base.surfaceExclusionReason;
+            const reached = (publicEntries.reached.has(file.relPath) || publicEntries.appReached.has(file.relPath)) && !base.surfaceExclusionReason;
             const libraryReach = reached && !base.cliDenominatorOverride && surfaceReason === null && !publicApiEntry;
             const isPublic = sym.seen_by !== "local_helper" && (base.cliDenominatorOverride || surfaceReason !== null || publicApiEntry || reached);
             // Already visible and still not public: 0.2.58's result stands, reason included.
             if (sym.seen_by === undefined && !isPublic) continue;
             const documentedPrivate = sym.documented_private === true;
-            const trivial = sym.trivial_body !== undefined;
+            // A component that only hands its props on is plumbing only where app reach alone would count it.
+            // A function counted by its name, its path, its place in an entry file, or a library's reach
+            // (counted since 0.2.63) keeps its count: what is already counted is never re-judged.
+            const appReachAlone =
+              publicEntries.appReached.has(file.relPath) && !publicEntries.reached.has(file.relPath) && !base.surfaceExclusionReason &&
+              surfaceReason === null && !publicApiEntry && !base.cliDenominatorOverride;
+            const trivial = sym.trivial_body !== undefined && (sym.trivial_body !== "hands_props_on" || appReachAlone);
             provisional.set(sym.name, {
               counted: isPublic && !documentedPrivate && !trivial,
               surfaceReason,
@@ -1316,7 +1453,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                     : publicApiEntry
                       ? { behavior_surface: "public_api_entry" }
                       : countedByReach
-                        ? { behavior_surface: "library_reach" }
+                        ? { behavior_surface: publicEntries.reached.has(file.relPath) ? "library_reach" : "app_reach" }
                         : {}),
                 ...(behaviorSurfaceExcluded ? { denominator_reason_code: "infra_behavior_surface" } : {}),
                 ...(notEntryPointAdjacent ? { denominator_reason_code: "not_entry_point_adjacent" } : {}),
@@ -1366,7 +1503,9 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                     : publicApiEntry
                       ? "Callable export from a package public entry module — countable library behavior surface."
                     : countedByReach
-                      ? LIBRARY_REACH_REASON
+                      ? publicEntries.reached.has(file.relPath)
+                        ? LIBRARY_REACH_REASON
+                        : APP_REACH_REASON
                     : behaviorSurfaceExcluded && surfaceExclusionReason
                       ? surfaceExclusionReason
                     : callableBehaviorCandidate
@@ -1700,6 +1839,13 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       return symbolsByFile.get(termRel)?.has(w.terminalBinding) && symbolsByFile.get(termRel)?.has(member) ? { id: `sym:${termRel}#${member}`, resolution: "injected_barrel" } : null;
     };
 
+    // Render links (`<Name />`): only to a symbol that is a function, a class or a callable const.
+    const seenRenders = new Set<string>();
+    const functionLikeIds = new Set(
+      nodes
+        .filter((n) => n.kind === "CodeSymbol" && (n.properties.symbol_kind !== "const" || n.properties.callable_const === true))
+        .map((n) => n.external_id)
+    );
     for (const [rel, calls] of rawCallsByFile) {
       const localSyms = symbolsByFile.get(rel);
       if (!localSyms) continue; // file emitted no symbols → no caller can exist
@@ -1710,6 +1856,39 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       for (const c of calls) {
         if (!localSyms.has(c.caller)) continue; // caller must be an emitted symbol
         const callerId = `sym:${rel}#${c.caller}`;
+        if (c.via === "render") {
+          // `<Name />`: the same-file function of that name, the function a same-file wrapper hands
+          // out under that name (`const Name = wrap(Impl)`), or what the import of that name resolves to.
+          let targetId: string | null = null;
+          let resolution = "same_file";
+          if (localSyms.has(c.callee) && functionLikeIds.has(`sym:${rel}#${c.callee}`)) targetId = `sym:${rel}#${c.callee}`;
+          else if (localSyms.has(c.callee) || !imports?.has(c.callee)) {
+            const wrapped = wrappedExportsByFile.get(rel)?.get(c.callee);
+            if (wrapped) targetId = `sym:${rel}#${wrapped}`;
+          } else {
+            const b = imports.get(c.callee)!;
+            const exported = isNonProductFile(b.targetRel) ? null : (wrappedExportsByFile.get(b.targetRel)?.get(b.imported) ?? exportedSymbolName(b.targetRel, b.imported));
+            if (exported) {
+              targetId = `sym:${b.targetRel}#${exported}`;
+              resolution = "import";
+            }
+          }
+          if (targetId && targetId !== callerId && functionLikeIds.has(targetId) && !seenRenders.has(`${callerId}|${targetId}`)) {
+            seenRenders.add(`${callerId}|${targetId}`);
+            edges.push(
+              makeEdge({
+                from_external_id: callerId,
+                to_external_id: targetId,
+                relationship_type: "RENDERS",
+                evidence_strength: "hard",
+                review_status: "auto_detected",
+                provenance: prov(rel),
+                properties: { resolution }
+              })
+            );
+          }
+          continue;
+        }
         if (c.via === "free") {
           if (localSyms.has(c.callee)) {
             // A position-bound symbol is not a module binding: a free `name()` calls something else.

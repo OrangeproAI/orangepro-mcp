@@ -65,7 +65,9 @@ import { createRequire } from "node:module";
 // v20: TS/JS sees five more export shapes (export lists, prototype methods,
 // exported-object methods, object-literal exports, unnamed defaults) and
 // carries per-symbol body/doc traits; warm v19 entries lack all of them.
-export const PARSER_VERSION = 23;
+// v24: a local helper carries the names a wrapper call exports it under; a body that only hands its
+// props on to one JSX element is a trivial body.
+export const PARSER_VERSION = 24;
 
 /** Tool package version, folded into the cache guard so UPGRADES auto-invalidate
  *  the cache — bumping PARSER_VERSION by hand is a discipline; this is a lock.
@@ -81,9 +83,9 @@ export const TOOL_VERSION: string = (() => {
 })();
 
 const SYMBOL_KINDS = new Set(["function", "class", "const", "method"]);
-const SEEN_BY = new Set(["local_helper", "export_list", "prototype_method", "exported_object_method", "object_literal_export", "unnamed_default_export", "exported_object_getter", "function_property"]);
+const SEEN_BY = new Set(["local_helper", "export_list", "prototype_method", "exported_object_method", "object_literal_export", "unnamed_default_export", "exported_object_getter", "function_property", "wrapped_export"]);
 const SHAPE_FORMS = new Set(["export_list", "prototype", "member", "literal_inline", "literal_reference", "unnamed_default"]);
-const TRIVIAL_BODIES = new Set(["empty", "stored_value", "stores_parameter"]);
+const TRIVIAL_BODIES = new Set(["empty", "stored_value", "stores_parameter", "hands_props_on"]);
 
 interface ParseEntry {
   symbols?: SymbolExtraction;
@@ -117,6 +119,7 @@ function validSymbols(v: unknown): SymbolExtraction | null {
     if (sym.documented_private !== undefined && typeof sym.documented_private !== "boolean") return null;
     if (sym.own_name_exported !== undefined && typeof sym.own_name_exported !== "boolean") return null;
     if (sym.unbound_name !== undefined && typeof sym.unbound_name !== "boolean") return null;
+    if (sym.wrapped_as !== undefined && (!Array.isArray(sym.wrapped_as) || sym.wrapped_as.some((a) => typeof a !== "string" || a.length === 0))) return null;
     if (sym.trivial_body !== undefined && (typeof sym.trivial_body !== "string" || !TRIVIAL_BODIES.has(sym.trivial_body))) return null;
     if (sym.pass_through !== undefined) {
       const pt = sym.pass_through as Record<string, unknown> | null;

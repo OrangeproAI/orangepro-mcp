@@ -127,6 +127,9 @@ export type RelationshipType =
   | "CALLS"
   // A call to or from a non-exported helper. Read only to follow a change to its public callers: never scored.
   | "HELPER_CALLS"
+  // `<Name … />` written in a function's body. Read only to follow a change to the functions that render it:
+  // never scored, never test evidence, not followed by flows.
+  | "RENDERS"
   | "USES_FRAMEWORK"
   | "DEPENDS_ON"
   | "CONFIGURED_BY"
