@@ -89,11 +89,11 @@ describe("item 9: agent docs, MCP text and CLI text use the README's tier names"
   it("the two rule files stay identical and name the README's tiers", () => {
     const root = readFileSync(join(ROOT, "rules/orangepro.mdc"), "utf8");
     expect(readFileSync(join(ROOT, "plugins/orangepro/rules/orangepro.mdc"), "utf8")).toBe(root);
-    expect(root).toContain("Proven, Reproven, Runs under tests, Linked, Unconfirmed, or No test found");
+    expect(root).toContain("Proven, Reproven, Runs under tests, Linked, Unconfirmed, or No linked test");
   });
 
   it("the RTM tool description lists the README's names", () => {
     const mcp = readFileSync(join(ROOT, "src/local/mcp.ts"), "utf8");
-    expect(mcp).toContain("Proven, Runs under tests, Linked, Unconfirmed, No test found, Reproven");
+    expect(mcp).toContain("Proven, Runs under tests, Linked, Unconfirmed, No linked test, Reproven");
   });
 });

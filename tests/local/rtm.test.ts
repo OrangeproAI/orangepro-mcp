@@ -191,7 +191,7 @@ describe("RTM builder", () => {
       no_link: 1
     });
     expect(rtm.rows.map((r) => [r.behavior_id, r.status])).toEqual([
-      ["sym:svc/math.go#Sub", "No test found"],
+      ["sym:svc/math.go#Sub", "No linked test"],
       ["sym:svc/math.go#Validate", "Unconfirmed"],
       ["REQ-1", "Linked"],
       ["sym:svc/math.go#Add", "Linked"]
@@ -465,7 +465,7 @@ describe("RTM builder", () => {
     // The imported file's symbols must NOT inherit the barrel's candidate signal.
     const sub = rtm.rows.find((r) => r.behavior_id === "sym:svc/math.go#Sub");
     expect(sub?.evidence_tier).toBe("none");
-    expect(sub?.status).toBe("No test found");
+    expect(sub?.status).toBe("No linked test");
     // Symbols in the matched file itself surface as candidate — visible, but never evidence.
     for (const row of rtm.rows.filter((r) => r.file === "src/index.ts")) {
       expect(row.evidence_tier).toBe("candidate");
@@ -490,7 +490,7 @@ describe("RTM builder", () => {
 
     const rtm = buildRtm(g, emptyLedger());
     expect(rtm.rows.find((r) => r.behavior_id === "sym:svc/math.go#Sub")).toMatchObject({
-      status: "No test found",
+      status: "No linked test",
       evidence_tier: "none"
     });
     expect(rtm.summary.proven).toBe(0);
@@ -557,7 +557,7 @@ describe("RTM builder", () => {
     };
     const rtm = buildRtm(graph(), ledger);
 
-    expect(rtm.rows.find((r) => r.behavior_id === "sym:svc/math.go#Sub")?.status).toBe("No test found");
+    expect(rtm.rows.find((r) => r.behavior_id === "sym:svc/math.go#Sub")?.status).toBe("No linked test");
     expect(rtm.rows.find((r) => r.behavior_id === "sym:svc/math.go#Validate")?.status).toBe("Unconfirmed");
     expect(rtm.summary).toMatchObject({ reproven_this_run: 0, attempted: 1, kept_rate: 0 });
   });
@@ -577,7 +577,7 @@ describe("RTM builder", () => {
     );
 
     const rtm = buildRtm(g, emptyLedger());
-    expect(rtm.rows.find((r) => r.behavior_id === "sym:svc/math.go#Sub")?.status).toBe("No test found");
+    expect(rtm.rows.find((r) => r.behavior_id === "sym:svc/math.go#Sub")?.status).toBe("No linked test");
     expect(rtm.summary.proven).toBe(0);
   });
 
@@ -589,7 +589,7 @@ describe("RTM builder", () => {
     // Validate carries only a lexical candidate edge → surfaces under its own
     // "candidate" status filter now, never under "associated".
     expect(rtm.rows.map((r) => r.status)).toEqual([
-      "No test found",
+      "No linked test",
       "Unconfirmed",
       "Linked",
       "Linked"
@@ -746,7 +746,7 @@ describe("RTM display-union (off-denominator proven symbols)", () => {
 });
 
 describe("item 9: the trace matrix uses the README's tier names in every format", () => {
-  const README_TIERS = ["Proven", "Runs under tests", "Linked", "Unconfirmed", "No test found"];
+  const README_TIERS = ["Proven", "Runs under tests", "Linked", "Unconfirmed", "No linked test"];
   const RTM_EXTRA = ["Reproven (this run)", "Generated-unverifiable"];
   const OLD = ["Dynamically Proven", "Runtime-covered", "Associated signal", "Candidate signal", "No integration signal"];
 
@@ -771,11 +771,11 @@ describe("item 9: the trace matrix uses the README's tier names in every format"
     expect(pick(["Linked"])).toEqual(pick(["Associated signal"]));
     expect(pick(["unconfirmed"])).toEqual(pick(["candidate"]));
     expect(pick(["Unconfirmed"])).toEqual(pick(["Candidate signal (unconfirmed)"]));
-    expect(pick(["No test found"])).toEqual(pick(["no-link"]));
+    expect(pick(["No linked test"])).toEqual(pick(["no-link"]));
     expect(pick(["no_integration_signal"])).toEqual(pick(["none"]));
     expect(pick(["runs under tests"])).toEqual(pick(["runtime-covered"]));
     expect(pick(["linked"]).length).toBeGreaterThan(0);
-    expect(pick(["No test found"]).length).toBeGreaterThan(0);
+    expect(pick(["No linked test"]).length).toBeGreaterThan(0);
   });
 
   // Item 46: a name it does not know is refused in one line; it never shows every row.

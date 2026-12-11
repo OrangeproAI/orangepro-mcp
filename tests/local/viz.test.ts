@@ -789,7 +789,7 @@ describe("viz HTML (v4 gap-first port, self-contained + offline)", () => {
     expect(html).toContain("Runs under tests = executed by a repo coverage report");
     expect(html).toContain("Linked = a resolved static test-to-behavior invocation");
     expect(html).toContain("It is not execution evidence and does not prove the test detects failure");
-    expect(html).toContain("No test found = no direct static or runtime signal found");
+    expect(html).toContain("No linked test = no direct static or runtime signal found");
     expect(html).toContain("Broad e2e or integration coverage may still exist");
     expect(html).toContain("language_tiers");
   });

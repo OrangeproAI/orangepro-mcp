@@ -2,7 +2,7 @@
 
 Try graph-grounded test generation **on your own machine, before creating a tenant
 or granting repo access.** OrangePro builds an evidence graph from a
-local checkout, scores its readiness, generates a few grounded tests with **your own
+local checkout, scores its test evidence, generates a few grounded tests with **your own
 model key**, and exports a portable evidence pack you can inspect — and later promote
 into a hosted OrangePro tenant.
 
@@ -55,7 +55,7 @@ opro init                       # create the .orangepro/ workspace
 opro analyze .                  # build the local evidence graph + write .orangepro/behavior-coverage.html (scan-all by default)
 opro status                     # fresh / stale / missing + score + privacy
 opro doctor                     # smallest next source that improves test quality
-opro score                      # readiness score + breakdown + "why not higher"
+opro score                      # evidence score + breakdown + "why not higher"
 opro gaps --limit 10            # behaviors with weak/missing test evidence
 opro generate --target REQ-001 --framework playwright --limit 3   # one graph-grounded suite, saved to the graph
 opro generate --compare --limit 3  # also a prompt-only suite and a judge: scored side by side + report (about three times the model use)
@@ -253,7 +253,7 @@ For coverage scoring, OrangePro uses one public glossary:
 - **Linked** means a test calls this exact function: a structural link, not proof.
 - **Unconfirmed** means a test file or a test with a similar name points here, but no call was
   traced: a lead, not evidence.
-- **No test found** means nothing links a test to it yet. It does not mean “untested.”
+- **No linked test** means no test is linked to it in the analyzed code. A test may still exist that the analysis could not trace. It does not mean “untested.”
 
 The reports, `tests.csv`, `rtm.md` and the CLI use these same five names (the README's evidence
 tiers). Earlier versions of the traceability matrix used other names for these tiers;
@@ -818,7 +818,7 @@ not mocked):
 
 The static map is broader than the dynamic pass: languages without a proof profile yet
 (Kotlin, Rust, ...) still get the full static picture (behaviors, flows, Linked,
-Unconfirmed, No test found, and any ingested runtime coverage). Where a language's
+Unconfirmed, No linked test, and any ingested runtime coverage). Where a language's
 profile cannot run, dynamic proof does not pretend — it reports a precise "not supported
 / workspace config missing" reason and those behaviors stay in their static tiers.
 
@@ -829,7 +829,7 @@ before accepting it from an untrusted client or edited checkout.
 Runtime coverage is reported separately when local coverage-tool artifacts are present. The
 local kit ingests Go coverprofiles, JS/TS `lcov.info`, Python coverage.py XML, and Java JaCoCo
 XML. These artifacts show executed lines inside symbols; they are not assertion-level proof and
-never promote Linked or No test found rows to Proven.
+never promote Linked or No linked test rows to Proven.
 
 For the highest-signal report in a repository with its own build/test workflow, bootstrap the
 repository first, run its native coverage target, optionally use `opro coverage .` to confirm the
@@ -839,9 +839,9 @@ only; `analyze` and `start` ingest detected artifacts while rebuilding the graph
 is a convenience for conventional repositories; prefer the repository's native coverage command
 when it needs custom build tags, generated assets, services, or test-runner flags.
 
-## Readiness score
+## Evidence score
 
-A 0–100 **readiness** signal (not a proof of lift), in bands: `thin` (0–39),
+A 0–100 summary of the **test evidence** in the graph (not a proof of lift, and not a pass mark: it does not decide whether anything merges or ships), in bands: `thin` (0–39),
 `usable` (40–59), `good` (60–74), `strong` (75+). The report always explains *why the
 score is not higher* — that is the trust feature. Exact weights and the formula stay
 internal; only the per-dimension breakdown, band, and missing-evidence are exposed.
@@ -856,7 +856,7 @@ reverse-engineering-ready. The strict schema validator enforces this boundary.
 
 ## Validation
 
-Before release, the local kit is checked against representative real repositories for
+Before each OrangePro release, the local kit is checked against representative real repositories for
 broken graph edges, parser downgrades, symbol truncation, and source-leak regressions.
 The public contract is simple: graph construction is deterministic and local; generated
 tests cite the file paths, symbols, tests, and evidence labels that grounded them.

@@ -82,14 +82,14 @@ describe("a test linked to the whole file", () => {
     const row = (title: string) => model.worklist.find((w) => w.title === title);
 
     expect(rtm).toMatch(/\| Checkout\.chargeOrder \| sym:src\/billing\/charge\.ts#Checkout\.chargeOrder \|[^\n]*\| Unconfirmed \|/);
-    expect(rtm).toMatch(/\| refundOrder \|[^\n]*\| No test found \|/);
+    expect(rtm).toMatch(/\| refundOrder \|[^\n]*\| No linked test \|/);
 
     expect(row("Checkout.chargeOrder")).toMatchObject({ evidence: "none", verb: "write", fileLink: "test/smoke.test.ts", reason: "No test calls it. Start with test/smoke.test.ts: it imports this file." });
     expect(row("refundOrder")?.fileLink).toBeUndefined();
     expect(row("refundOrder")?.reason).toBe("No linked test.");
 
     expect(cells.get("Checkout.chargeOrder")).toEqual({ evidence: "Candidate link only, not confirmed", todo: "Write: No test calls it. Start with test/smoke.test.ts: it imports this file." });
-    expect(cells.get("refundOrder")).toEqual({ evidence: "No test found", todo: "Write: No linked test." });
+    expect(cells.get("refundOrder")).toEqual({ evidence: "No linked test", todo: "Write: No linked test." });
 
     // Score and evidence counts do not move: the row only names the link.
     expect(model.counts.evidence.unconfirmed).toBe(1);

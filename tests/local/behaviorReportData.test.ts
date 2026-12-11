@@ -1079,7 +1079,7 @@ describe("item 9: the reports and tests.csv show only the README's tier names", 
     const { renderDetailedReport } = await import("../../src/local/viz/detailedReport.js");
     const { testsCsv } = await import("../../src/local/viz/testsExport.js");
     const { EVIDENCE_LABEL } = await import("../../src/local/viz/worklist.js");
-    expect(Object.values(EVIDENCE_LABEL).sort()).toEqual(["Linked", "No test found", "Proven", "Runs under tests", "Unconfirmed"]);
+    expect(Object.values(EVIDENCE_LABEL).sort()).toEqual(["Linked", "No linked test", "Proven", "Runs under tests", "Unconfirmed"]);
     const model = await reportModelOf(withDelete(graph()));
     const csv = testsCsv(model.worklist, { repository: model.repo.name, commit: model.repo.commit, toolVersion: model.tool, generatedAt: model.generatedAt });
     const outputs = { summary: renderSummaryReport(model), detailed: renderDetailedReport({ model, csv }), csv };
