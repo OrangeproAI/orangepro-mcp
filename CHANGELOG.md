@@ -2,6 +2,18 @@
 
 Dates below are America/Los_Angeles (Pacific Time), converted from the npm publish timestamp (`npm view <package> time`) or from a cited GitHub release. This file covers `@orangepro/mcp-server` and `@orangepro/orangepro-mcp`. It includes only versions and dates that were verified, and it does not invent release notes. For versions that already have official notes in the repo or on GitHub, those notes are summarized or linked.
 
+## 0.2.65 — 2026-12-11
+
+Official notes: [docs/releases/0.2.65.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.65/docs/releases/0.2.65.md). GitHub release: [v0.2.65](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.65).
+
+From the official 0.2.65 notes:
+
+- `opro changed-targets` reads Python: a merged change's Python lines map to the exact function or method they fall in.
+- A Python test whose `pytest.raises` block meets a different exception counts as a catch, in two exact shapes; every Python proof result names the kind of catch (proof rule v7).
+- The label "No test found" is now "No linked test", and "readiness score" is "evidence score" in text; `opro rtm --status no-test-found` still works.
+- The launcher package carries the MIT `LICENSE` file.
+- The first run after upgrading is a full run: proof rule v7.
+
 ## 0.2.64 — 2026-12-09
 
 Official notes: [docs/releases/0.2.64.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.64/docs/releases/0.2.64.md). GitHub release: [v0.2.64](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.64).
