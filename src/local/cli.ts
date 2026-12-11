@@ -431,7 +431,7 @@ async function main(): Promise<number> {
         const reveal = coverageRevealLine(res.rtm.summary);
         if (reveal) out(`  ${reveal}`);
         out(`  Linked:                ${res.rtm.summary.associated} (static test link, not dynamic proof)`);
-        out(`  No test found:         ${res.rtm.summary.no_link}`);
+        out(`  No linked test:         ${res.rtm.summary.no_link}`);
         out(`  AI-linked:      ${res.ai_linked.behaviors} behavior(s), ${res.ai_linked.symbols} symbol(s), ${res.ai_linked.links} weak link(s) — not coverage`);
         if (res.ai_links.status === "applied") {
           const generated = res.ai_links.generate?.mode === "generate" ? res.ai_links.generate : undefined;
@@ -1199,7 +1199,7 @@ async function main(): Promise<number> {
       const res = opScore(cwd);
       if (json) printJson(res);
       else {
-        out(`Test-readiness score: ${res.overall}/100  (${res.band})`);
+        out(`Test-evidence score: ${res.overall}/100  (${res.band})`);
         const d = res.denominator;
         out(
           `Coverage measured over ${d.total} behavior(s) — ${d.code_export} functions/classes in your code, ` +
@@ -1518,7 +1518,7 @@ async function main(): Promise<number> {
         out(`  Proven:                ${res.summary.proven}`);
         out(`  Runs under tests:      ${res.summary.runtime_covered}`);
         out(`  Linked:                ${res.summary.associated}`);
-        out(`  No test found:         ${res.summary.no_link}`);
+        out(`  No linked test:         ${res.summary.no_link}`);
         out(`  reproven:    ${res.summary.reproven_this_run}`);
         out(`  kept-rate:   ${res.summary.kept_rate}% (${res.summary.reproven_this_run}/${res.summary.attempted})`);
         if (res.scope?.guidance) out(`  scope:       ${res.scope.guidance}`);

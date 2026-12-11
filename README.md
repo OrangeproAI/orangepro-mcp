@@ -18,6 +18,8 @@
 
 OrangePro catches behavior regressions after merge, before release. It maps every public function in your repository, links each one to the tests that actually call it, and ranks what's left by what it can break. For a test you care about, it breaks the function in an isolated copy and checks that the test fails at its own assertion. It runs on your machine, uses no AI model for scoring, and sends nothing to OrangePro. Mapping, gap ranking and proof work with no model key. Drafting a test with real assertions needs a model provider; with no key, `provider: deterministic` returns placeholders only (see Model setup under [Reference](#reference)).
 
+It is not a pull request gate or a release gate: it reports, and your team decides.
+
 ```bash
 npx -y @orangepro/mcp-server@latest start .
 ```
@@ -99,7 +101,7 @@ Qodo and CodeRabbit review pull requests. That is useful, and it is not the same
 | Built for | Testing and verifying AI-written code, with proof that your tests would catch a break. | AI code review and governance for engineering teams shipping at agent speed. | AI code review, with optional unit test generation and application-level QA. |
 | How it proves a test | Mutation proof on the functions that matter most. A test counts only with a pass on the original and a fail on a broken copy. | Review comments, coding standards and rules, PR triage, and governance across repositories. | Review comments, summaries, suggested fixes, and pre-merge checks. CodeRabbit Verify generates user journeys and runs them against the application. |
 | Tests | Ranks real test gaps, then proves or drafts tests. Optional drafting uses your own model key. | The current product pages focus on review and governance. The legacy PR `test` command was deprecated on 1 Sep 2026 with "No direct replacement," and was scheduled for removal on 1 Oct 2026. The open-source Qodo Cover repository is still public. | `@coderabbitai generate unit tests` on the Team plan, and on Essentials for public repositories. CodeRabbit's docs mark this as Open Beta. Generated tests are not a receipt that your existing suite would catch a break. |
-| When it runs | After merge, before release, on the combined code you are about to ship. | On pull requests, and in the agent loop, before merge. | On pull requests, and also in the IDE and CLI, before merge. |
+| When it runs | After merge, before release, on the merged code. It does not block a merge or a release. | On pull requests, and in the agent loop, before merge. | On pull requests, and also in the IDE and CLI, before merge. |
 | How you run it | Free, MIT licensed, on your machine, including as an MCP server: `npx -y @orangepro/mcp-server@latest start .` | A hosted platform. Local review now goes through the Qodo Agentic Toolbox with a coding agent. The IDE plugin was retired on 30 Oct 2026. Qodo pull request review was not affected. | A hosted service. Reviews of public repositories are free. |
 
 Longer write-ups, with the same sources: [Qodo alternatives](https://orangepro.ai/alternatives/qodo) and [CodeRabbit alternatives](https://orangepro.ai/alternatives/coderabbit). The product site is [orangepro.ai](https://orangepro.ai).
@@ -162,7 +164,7 @@ Every function gets exactly one evidence label. The four things to do above are 
 | **Runs under tests** | A coverage tool you ran executed this code. | Prove |
 | **Linked** | A test calls this exact function. That's a structural link, not proof. | Prove |
 | **Unconfirmed** | A test file or a test with a similar name points here, but no call was traced. That's a lead, not evidence. | Check |
-| **No test found** | Nothing links a test to it. | Write |
+| **No linked test** | No test is linked to it in the analyzed code. A test may still exist that the analysis could not trace. | Write |
 
 A proof that ran and did not catch the break turns the function into **Write**; a proof made before the code changed turns it back into **Prove**.
 
@@ -381,7 +383,7 @@ Add `--json` to any read command for machine output. Run `opro help` for every f
 | `orangepro_changed_impact` | What a diff touches |
 | `orangepro_status` | Workspace state without running anything |
 | `orangepro_doctor` | What evidence to add next |
-| `orangepro_graph_score` | Graph readiness (0–100) |
+| `orangepro_graph_score` | Graph evidence score (0–100) |
 | `orangepro_rtm` | Traceability matrix |
 | `orangepro_stats` | Aggregate statistics |
 | `orangepro_record_run` | Record a test run result |

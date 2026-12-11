@@ -30,7 +30,7 @@ opro agent --client cursor
 
 Paste the printed block into Cursor Settings -> MCP or `~/.cursor/mcp.json`. If Cursor does not inherit your shell environment, add the provider key to the `env` block of the local MCP config.
 
-If your Cursor setup supports custom commands, map `/opro` to: call `orangepro_start` for the current checkout, then follow the returned `next_actions`. The shortcut should use the MCP tool so Proven / Linked / Unconfirmed / No test found semantics stay intact.
+If your Cursor setup supports custom commands, map `/opro` to: call `orangepro_start` for the current checkout, then follow the returned `next_actions`. The shortcut should use the MCP tool so Proven / Linked / Unconfirmed / No linked test semantics stay intact.
 
 ## Agent Prompt
 

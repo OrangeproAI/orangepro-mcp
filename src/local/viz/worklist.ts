@@ -28,10 +28,10 @@ export const EVIDENCE_LABEL: Record<Evidence, string> = {
   runtime: "Runs under tests",
   linked: "Linked",
   unconfirmed: "Unconfirmed",
-  none: "No test found"
+  none: "No linked test"
 };
 /**
- * A "No test found" row whose file a test file is linked to (it imports the file, or is
+ * A "No linked test" row whose file a test file is linked to (it imports the file, or is
  * named after it): the trace matrix counts that as a Candidate, so the row says so too.
  */
 export const FILE_LINK_EVIDENCE_LABEL = "Candidate link only, not confirmed";
@@ -225,7 +225,7 @@ export interface WorkItem {
   readFirstVia?: string;
   /** The last proof's mutated run hit the time limit: the row's reason says so, and nothing replaces it. */
   proofTimedOut?: true;
-  /** JS/TS "No test found" rows only: a test file linked to the function's file, not to the function. */
+  /** JS/TS "No linked test" rows only: a test file linked to the function's file, not to the function. */
   fileLink?: string;
   deletes?: { via: string; store: string };
   churn: number;
@@ -531,7 +531,7 @@ export function buildWorklist(graph: LocalGraph, ledger: Ledger, ranked: readonl
     });
     const { verb } = verdict;
     let { reason } = verdict;
-    // The matrix counts a test linked to the whole file as a Candidate; say so instead of "No test found".
+    // The matrix counts a test linked to the whole file as a Candidate; say so instead of "No linked test".
     const links = evidence === "none" && JS_TS_FILE_RE.test(gap.file) ? linksByFile.get(gap.file) : undefined;
     const fileLink = links ? (pickTestFile(gap.file, links.map((l) => l.file)) ?? [...links].map((l) => l.file).sort()[0]) : undefined;
     if (fileLink && reason === NO_TEST_REASON) {

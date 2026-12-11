@@ -4,7 +4,7 @@ import { languageOf } from "./analyze/classify.js";
 import { targetFingerprint, type Ledger } from "./ledger.js";
 
 export type RtmFormat = "md" | "csv" | "json";
-export type RtmStatus = "Proven" | "Runs under tests" | "Linked" | "Unconfirmed" | "No test found" | "Reproven (this run)" | "Generated-unverifiable";
+export type RtmStatus = "Proven" | "Runs under tests" | "Linked" | "Unconfirmed" | "No linked test" | "Reproven (this run)" | "Generated-unverifiable";
 export type RtmEvidenceTier = "proven" | "runtime" | "associated" | "candidate" | "none";
 
 export interface RtmRow {
@@ -67,7 +67,7 @@ interface RtmIndexes {
 }
 
 const STATUS_ORDER: Record<RtmStatus, number> = {
-  "No test found": 0,
+  "No linked test": 0,
   "Unconfirmed": 1,
   "Linked": 2,
   "Generated-unverifiable": 3,
@@ -172,7 +172,7 @@ export function renderRtmMarkdown(result: RtmResult): string {
     `| Runs under tests | ${s.runtime_covered} |`,
     `| Linked | ${s.associated} |`,
     `| Unconfirmed | ${s.candidate} |`,
-    `| No test found | ${s.no_link} |`,
+    `| No linked test | ${s.no_link} |`,
     `| Reproven this run | ${s.reproven_this_run} |`,
     `| Generated unverifiable | ${s.generated_unverifiable} |`,
     `| Proven source | ${s.coverage_confirmed} / ${s.coverage_total} (${s.coverage_pct}%) |`,
@@ -290,7 +290,7 @@ function statusFor(evidence: RtmEvidenceTier, ledgerRecord: Ledger["records"][nu
   if (ledgerRecord?.status === "generated_unverifiable") return "Generated-unverifiable";
   if (evidence === "associated") return "Linked";
   if (evidence === "candidate") return "Unconfirmed";
-  return "No test found";
+  return "No linked test";
 }
 
 /**
@@ -491,7 +491,7 @@ function normalizeStatusFilter(statuses: string[] | undefined): Set<RtmStatus> |
     else if (s === "runtime" || s === "runtime-covered" || s === "runtimecovered" || s === "runs-under-tests") out.add("Runs under tests");
     else if (s === "associated" || s === "associated-signal" || s === "linked" || s === "statically-linked") out.add("Linked");
     else if (s === "candidate" || s === "candidate-signal" || s === "candidate-signal-(unconfirmed)" || s === "unconfirmed") out.add("Unconfirmed");
-    else if (s === "no-link" || s === "nolink" || s === "none" || s === "no-integration-signal" || s === "no-test-found") out.add("No test found");
+    else if (s === "no-link" || s === "nolink" || s === "none" || s === "no-integration-signal" || s === "no-test-found" || s === "no-linked-test") out.add("No linked test");
     else if (s === "reproven" || s === "reproven-this-run") out.add("Reproven (this run)");
     else if (s === "generated-unverifiable" || s === "unverifiable") out.add("Generated-unverifiable");
     else throw new RtmStatusError(raw.trim());

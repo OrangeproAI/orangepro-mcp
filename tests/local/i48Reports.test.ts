@@ -119,7 +119,7 @@ function fixtureRepo(): string {
 describe("item 48: the reports", () => {
   it("bumps both versions", () => {
     expect(REPORT_DATA_VERSION).toBe(9);
-    expect(REPORT_RENDERER_VERSION).toBe("r18.2");
+    expect(REPORT_RENDERER_VERSION).toBe("r18.3");
   });
 
   it("summary: the platform card comes right after the top functions, with the link from the one constant", () => {

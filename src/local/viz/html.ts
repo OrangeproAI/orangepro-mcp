@@ -223,7 +223,7 @@ function initViz() {
     proven:     { color:'var(--proven)', label:'Proven' },
     runtime:    { color:'var(--runtime)', label:'Runs under tests' },
     associated: { color:'var(--assoc)', label:'Linked' },
-    none:       { color:'var(--none)', label:'No test found' }
+    none:       { color:'var(--none)', label:'No linked test' }
   };
 
   // ===================================================================
@@ -388,7 +388,7 @@ function initViz() {
           '<div class="trow"><span style="color:var(--proven)">Proven</span><span class="v">' + fmt(a.proven) + '</span></div>' +
           '<div class="trow"><span style="color:var(--runtime)">Runtime</span><span class="v">' + fmt(a.runtime) + '</span></div>' +
           '<div class="trow"><span style="color:var(--assoc)">Linked</span><span class="v">' + fmt(a.associated) + '</span></div>' +
-          '<div class="trow"><span style="color:var(--none)">No test found</span><span class="v">' + fmt(a.none) + '</span></div>',
+          '<div class="trow"><span style="color:var(--none)">No linked test</span><span class="v">' + fmt(a.none) + '</span></div>',
           (e.clientX||0),(e.clientY||0));
       }
       g.addEventListener('mouseenter', hubTip); g.addEventListener('mousemove', hubTip); g.addEventListener('mouseleave', hideTip);
@@ -423,7 +423,7 @@ function initViz() {
         var label = (dt.tier === 'proven') ? 'Proven — dynamic targeted proof'
                   : (dt.tier === 'runtime') ? 'Runs under tests — executed by a coverage report, not proof'
                   : (dt.tier === 'associated') ? 'Linked — resolved static test-to-behavior invocation; not execution or mutation proof'
-                  : 'No test found — no static or runtime signal';
+                  : 'No linked test — no static or runtime signal';
         showTip('<div class="tt">' + esc(dt.area) + ' &middot; symbol</div>' +
           '<div class="trow"><span>tier</span><span class="v" style="color:' + col + '">' + TIER[dt.tier].label + '</span></div>' +
           '<div style="margin-top:6px;color:var(--ink-3);font-size:11px">' + label + '</div>',
@@ -639,7 +639,7 @@ function initViz() {
           '<div class="trow"><span style="color:var(--proven)">Proven</span><span class="v">' + fmt(a.proven) + '</span></div>' +
           '<div class="trow"><span style="color:var(--runtime)">Runtime</span><span class="v">' + fmt(a.runtime) + '</span></div>' +
           '<div class="trow"><span style="color:var(--assoc)">Linked</span><span class="v">' + fmt(a.associated) + '</span></div>' +
-          '<div class="trow"><span style="color:var(--none)">No test found</span><span class="v">' + fmt(a.none) + '</span></div>',
+          '<div class="trow"><span style="color:var(--none)">No linked test</span><span class="v">' + fmt(a.none) + '</span></div>',
           e.clientX, e.clientY);
       });
       el.addEventListener('mouseleave', hideTip);
@@ -718,7 +718,7 @@ function initViz() {
           '<span class="s" style="width:' + (l.proven/denom*100) + '%;background:var(--proven)" title="proven ' + fmt(l.proven) + '"></span>' +
           '<span class="s" style="width:' + (l.runtime_covered/denom*100) + '%;background:var(--runtime)" title="runtime ' + fmt(l.runtime_covered) + '"></span>' +
           '<span class="s" style="width:' + (l.associated/denom*100) + '%;background:var(--assoc)" title="associated ' + fmt(l.associated) + '"></span>' +
-          '<span class="s" style="width:' + (l.unlinked/denom*100) + '%;background:var(--none)" title="no test found ' + fmt(l.unlinked) + '"></span>' +
+          '<span class="s" style="width:' + (l.unlinked/denom*100) + '%;background:var(--none)" title="no linked test ' + fmt(l.unlinked) + '"></span>' +
         '</div>' +
         '<div class="lstotal">' + fmt(l.total) + '</div>';
       host.appendChild(row);
@@ -977,7 +977,7 @@ const HTML_TEMPLATE = `<!DOCTYPE html>
     </div>
     <div class="hl-frame">
       A small proven % is the point: a behavior is <b>proven</b> only when a dynamic targeted proof certificate closes it.
-      The rest <b>runs under tests</b>, is <b>Linked</b> or <b>Unconfirmed</b>, or has <b>no test found</b> — not "untested," just not yet proven. The hero is the gap zone on the right.
+      The rest <b>runs under tests</b>, is <b>Linked</b> or <b>Unconfirmed</b>, or has <b>no linked test</b> — not "untested," just not yet proven. The hero is the gap zone on the right.
     </div>
     <div class="hl-kpis">
       <div class="kpi proven"><div class="k">Proven</div><div class="v num" id="kpi-proven">0</div></div>
@@ -1031,11 +1031,11 @@ const HTML_TEMPLATE = `<!DOCTYPE html>
               <div class="legend-row"><svg class="gly" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.2" fill="var(--proven)"/></svg><div><div class="lt">Proven</div><div class="ld">disc · dynamic targeted proof</div></div></div>
               <div class="legend-row"><svg class="gly" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.2" fill="var(--runtime)"/></svg><div><div class="lt">Runs under tests</div><div class="ld">disc · executed by coverage, not proof</div></div></div>
               <div class="legend-row"><svg class="gly" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5" fill="none" stroke="var(--assoc)" stroke-width="2.4"/></svg><div><div class="lt">Linked</div><div class="ld">ring · invocation-backed static signal, not proof</div></div></div>
-              <div class="legend-row"><svg class="gly" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.4" fill="none" stroke="var(--none)" stroke-width="2.2"/><circle cx="8" cy="8" r="7" fill="none" stroke="var(--none)" stroke-width="1" opacity=".55"/></svg><div><div class="lt">No test found</div><div class="ld">glowing ring · no test signal</div></div></div>
+              <div class="legend-row"><svg class="gly" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.4" fill="none" stroke="var(--none)" stroke-width="2.2"/><circle cx="8" cy="8" r="7" fill="none" stroke="var(--none)" stroke-width="1" opacity=".55"/></svg><div><div class="lt">No linked test</div><div class="ld">glowing ring · no test signal</div></div></div>
             </div>
             <div><h3>Code areas</h3><div class="areafilters" id="areafilters"></div></div>
             <div class="explain">
-              <b>Tier definitions.</b> Proven = dynamic targeted mutation proof recorded in the local ledger, not static matching or LLM. Runs under tests = executed by a repo coverage report. Linked = a resolved static test-to-behavior invocation. It is not execution evidence and does not prove the test detects failure. No test found = no direct static or runtime signal found. Broad e2e or integration coverage may still exist.
+              <b>Tier definitions.</b> Proven = dynamic targeted mutation proof recorded in the local ledger, not static matching or LLM. Runs under tests = executed by a repo coverage report. Linked = a resolved static test-to-behavior invocation. It is not execution evidence and does not prove the test detects failure. No linked test = no direct static or runtime signal found. Broad e2e or integration coverage may still exist.
             </div>
           </div>
           <div class="stage" id="stage">
@@ -1074,7 +1074,7 @@ const HTML_TEMPLATE = `<!DOCTYPE html>
                   <span><span class="dotc" style="background:var(--proven)"></span>Proven <b class="num" id="sb-proven">0</b></span>
                   <span><span class="dotc" style="background:var(--runtime)"></span>Runtime <b class="num" id="sb-runtime">0</b></span>
                   <span><span class="dotc" style="background:var(--assoc)"></span>Assoc <b class="num" id="sb-assoc">0</b></span>
-                  <span><span class="dotc" style="background:var(--none)"></span>No test found <b class="num" id="sb-none">0</b></span>
+                  <span><span class="dotc" style="background:var(--none)"></span>No linked test <b class="num" id="sb-none">0</b></span>
                 </div>
               </div>
             </div>
@@ -1123,7 +1123,7 @@ const HTML_TEMPLATE = `<!DOCTYPE html>
             <div class="seg proven"><div class="k">Proven</div><div class="v num" id="dm-proven">0</div></div>
             <div class="seg runtime"><div class="k">Runtime</div><div class="v num" id="dm-runtime">0</div></div>
             <div class="seg assoc"><div class="k">Assoc</div><div class="v num" id="dm-assoc">0</div></div>
-            <div class="seg none"><div class="k">No test found</div><div class="v num" id="dm-none">0</div></div>
+            <div class="seg none"><div class="k">No linked test</div><div class="v num" id="dm-none">0</div></div>
           </div>
           <h3 style="font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink-3);margin:0 0 9px">Uncovered symbols — no proven test (sampled, worst first)</h3>
           <div class="gaplist" id="gaplist"></div>

@@ -73,7 +73,7 @@ For baseline work:
 5. After a pass, take the `prove_run` args returned by `orangepro_generate_tests` and pass them to `orangepro_prove` to attempt Proven; use `record_run` only for static diagnostics.
 
 Do not treat drafts as runnable tests. Drafts are context.
-Do not claim coverage changed unless OrangePro reports Proven, Reproven, Runs under tests, Linked, Unconfirmed, or No test found changed.
+Do not claim coverage changed unless OrangePro reports Proven, Reproven, Runs under tests, Linked, Unconfirmed, or No linked test changed.
 ```
 
 ## CLI Fallback
@@ -129,7 +129,7 @@ Go and Java do not take `replacement`. They take `test_run` (`^TestName$` for Go
 - **Runs under tests**: the repo's own coverage tool executed the code; this is runtime observation, not assertion-level proof.
 - **Linked**: a test calls this exact function. That is a structural link, not proof.
 - **Unconfirmed**: a test file or a test with a similar name points here, but no call was traced. That is a lead, not evidence.
-- **No test found**: nothing links a test to it.
+- **No linked test**: no test is linked to it in the analyzed code; a test may still exist that the analysis could not trace.
 
 Generated-test promotion numbers should count only tests that run in the target
 repo, reference real product symbols, and contain non-vacuous assertions.
@@ -147,7 +147,7 @@ For repos that use an `AGENTS.md`, keep the OrangePro instruction short:
   `opro generate --target <target-id> --single --limit 1`.
 - Write only tests that include `run_hints`; drafts are context, not runnable claims.
 - Write each generated body to `suggested_path`, run `run_command`, then take the `prove_run` args returned by `orangepro_generate_tests` and pass them to `orangepro_prove` after a pass to attempt Proven. Use `record_run` only for static diagnostics.
-- Report coverage status as Proven / Reproven / Runs under tests / Linked / Unconfirmed / No test found. A successful proof stores ledger status `reproven` and the oracle says `proven: true`, including the first time. Proven is the report count. Reproven (this run) is the traceability label for that certificate, not a second proof. Do not promote Linked, Unconfirmed or AI links to Proven.
+- Report coverage status as Proven / Reproven / Runs under tests / Linked / Unconfirmed / No linked test. A successful proof stores ledger status `reproven` and the oracle says `proven: true`, including the first time. Proven is the report count. Reproven (this run) is the traceability label for that certificate, not a second proof. Do not promote Linked, Unconfirmed or AI links to Proven.
 ```
 
 ## Verification Loop
@@ -161,5 +161,5 @@ opro status
 opro gaps --limit 10
 ```
 
-Report what changed. If nothing moved from No test found or Linked to Proven, say so
+Report what changed. If nothing moved from No linked test or Linked to Proven, say so
 plainly.

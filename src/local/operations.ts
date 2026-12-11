@@ -1911,7 +1911,7 @@ export function opGaps(root: string, opts: { limit?: number; min_priority?: stri
     top_risk_gaps: topRiskGaps,
     risk_model: {
       formula: "OrangePro Risk Score = Probability(1-10) × Impact(1-10) × DetectionDifficulty(1|5|10); P = normalize(git_churn*0.35 + fan_out*0.30 + new_code*15 + complexity*0.20); I = normalize(fan_in*0.30 + route_weight*0.30 + flow_position*0.20 + data_sensitivity*0.20); D = {proven:1, associated:5, none:10}",
-      note: "Risk ranking is prioritization only. It does not change Proven, Runs under tests, Linked, No test found, or coverage percentages."
+      note: "Risk ranking is prioritization only. It does not change Proven, Runs under tests, Linked, No linked test, or coverage percentages."
     }
   };
 }

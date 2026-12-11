@@ -40,7 +40,7 @@ into it, and no generated tests are written anywhere. Steps:
 
 1. **analyze** — builds the evidence graph from the local checkout (no upload) and
    the offline graph explorer HTML.
-2. **score** — readiness score (0–100) with a breakdown and "why it is not higher".
+2. **score** — evidence score (0–100) with a breakdown and "why it is not higher".
 3. **doctor** — the smallest next steps to improve generated tests.
 4. **gaps** — behaviors with weak/no test evidence.
 5. **generate** — the same model twice: **Local KG (graph-grounded)** vs **raw

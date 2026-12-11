@@ -352,7 +352,7 @@ describe("start orchestration", () => {
     expect(res.analyze.candidate_relationships_count).toBe(graph.candidate_edges.length);
     expect(graph.candidate_edges.some((e) => e.review_status === "ai_suggested")).toBe(true);
     expect(res.rtm.rows.some((r) => r.status === "Linked")).toBe(false);
-    expect(res.rtm.rows.some((r) => r.status === "No test found")).toBe(true);
+    expect(res.rtm.rows.some((r) => r.status === "No linked test")).toBe(true);
   });
 
   it("auto-applies AI candidate flows during start when a provider is configured without changing Proven", async () => {

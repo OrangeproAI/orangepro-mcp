@@ -185,9 +185,9 @@ export function createLocalServer(): McpServer {
   server.registerTool(
     "orangepro_graph_score",
     {
-      title: "Graph readiness score",
+      title: "Graph evidence score",
       description:
-        "Return the local graph readiness score (0-100), band, per-dimension breakdown, and plain-language missing evidence. Readiness signal, not a proof of test lift.",
+        "Return the local graph evidence score (0-100), band, per-dimension breakdown, and plain-language missing evidence. A summary of the evidence in the graph: not a pass mark and not proof.",
       inputSchema: { ...Workspace },
       annotations: { readOnlyHint: true, destructiveHint: false }
     },
@@ -458,7 +458,7 @@ export function createLocalServer(): McpServer {
     {
       title: "Deterministic traceability matrix",
       description:
-        "Write and return a deterministic Requirements Traceability Matrix. Status comes only from the local graph and gap-fill ledger: Proven, Runs under tests, Linked, Unconfirmed, No test found, Reproven, or Generated-unverifiable. No LLM calls.",
+        "Write and return a deterministic Requirements Traceability Matrix. Status comes only from the local graph and gap-fill ledger: Proven, Runs under tests, Linked, Unconfirmed, No linked test, Reproven, or Generated-unverifiable. No LLM calls.",
       inputSchema: {
         ...Workspace,
         format: z.enum(["md", "csv", "json"]).optional().describe("Output format. Default md."),
