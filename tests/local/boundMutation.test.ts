@@ -1041,7 +1041,7 @@ describe("opDynamicProof — routing by re-parsing the target file", { timeout: 
     const before = snapshot(W);
     const result = opDynamicProof(W, { target_symbol: "sym:lib/basket.js#basket.total", source: W, test_path: "test/basket.test.js", replacement: KILL, runner: "mocha" }, deps);
     expect(result.oracle).toMatchObject({ status: "proven", proven: true, mutation_route: "bound" });
-    expect(result.record).toMatchObject({ closed: true, status: "reproven", dynamic_proof: { oracle_version: "orangepro.targeted_mutation_oracle.v6" } });
+    expect(result.record).toMatchObject({ closed: true, status: "reproven", dynamic_proof: { oracle_version: "orangepro.targeted_mutation_oracle.v7" } });
     expect(snapshot(W)).toEqual(before);
   });
 

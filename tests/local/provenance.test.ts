@@ -80,11 +80,11 @@ describe("artifact identity", () => {
     const identity = buildArtifactIdentity(graph({ "src/a.ts": { hash: "sha256:a", size: 1, kind: "code" } }), inputs);
 
     expect(ANALYZER_VERSION).toBe("orangepro.analyzer.v19");
-    expect(PROOF_ORACLE_VERSION).toBe("orangepro.targeted_mutation_oracle.v6");
+    expect(PROOF_ORACLE_VERSION).toBe("orangepro.targeted_mutation_oracle.v7");
     expect(ORS_VERSION).toBe("orangepro.ors.stable_population.v3");
     expect(identity).toMatchObject({
       analyzer_version: "orangepro.analyzer.v19",
-      oracle_version: "orangepro.targeted_mutation_oracle.v6",
+      oracle_version: "orangepro.targeted_mutation_oracle.v7",
       ors_version: "orangepro.ors.stable_population.v3"
     });
   });

@@ -474,7 +474,198 @@ function didNotRaise(normalized) {
   return Boolean(first) && (first[1] === "Failed" || first[1].endsWith(".Failed")) && /^DID NOT RAISE\b/.test(first[2]);
 }
 
-function classifyPytest(run, nodeid) {
+/**
+ * Exceptions that never count as "the code raised something else": the runner's own outcomes,
+ * interrupts, and anything whose name says a wait ran out or was cancelled. A time-out is about how
+ * long the machine took, not about what the code does.
+ */
+const NOT_A_RAISED_EXCEPTION = /^(?:Failed|Skipped|Exit|XFailed|KeyboardInterrupt|SystemExit|GeneratorExit)$|time[_]?out|timed[_]?out|time[_]?limit|too[_]?slow|deadline|cancel/i;
+
+function indentOf(line) {
+  return line.length - line.trimStart().length;
+}
+
+/**
+ * The call that starts at `open` (the index of its `(`): its top-level arguments and the index of its
+ * closing bracket. Null if it does not close on this line, or a comment starts inside it.
+ */
+function callAt(text, open) {
+  const args = [];
+  let depth = 0;
+  let quote = null;
+  let start = open + 1;
+  for (let at = open; at < text.length; at++) {
+    const ch = text[at];
+    if (quote) {
+      if (ch === "\\") at++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "#") return null;
+    else if (ch === "(" || ch === "[" || ch === "{") depth++;
+    else if (ch === ")" || ch === "]" || ch === "}") {
+      depth--;
+      if (depth === 0) {
+        const last = text.slice(start, at).trim();
+        if (last) args.push(last);
+        return { args, end: at };
+      }
+    } else if (ch === "," && depth === 1) {
+      args.push(text.slice(start, at).trim());
+      start = at + 1;
+    }
+  }
+  return null;
+}
+
+/** `import pytest` at module level, and nothing in the file gives the name `pytest` another meaning. */
+function pytestIsPytest(lines) {
+  if (!lines.some((line) => /^import\s+pytest\s*(?:#.*)?$/.test(line))) return false;
+  return !lines.some((line) => /^\s*(?:import\s+\S+\s+as\s+pytest\b|from\s+\S+\s+import\s+[^#\n]*\bas\s+pytest\b|from\s+\S+\s+import\s+(?:[^#\n]*,\s*)?pytest\b|pytest\s*(?::[^=\n]*)?=(?!=)|(?:async\s+)?def\s+pytest\b|class\s+pytest\b|del\s+pytest\b|global\s+pytest\b)/.test(line));
+}
+
+// A plain name, a dotted name, or a tuple of them: evaluating it runs no call.
+const PLAIN_EXPECTED = /^\(?\s*[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)*\s*,?\s*\)?$/;
+// An argument that runs nothing when it is evaluated: a name, a dotted name, a number, a short plain string, or `name=` one of those.
+const PLAIN_ARGUMENT = /^(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:[A-Za-z_][A-Za-z0-9_.]*|-?\d[\d_.]*|'[^'\\]*'|"[^"\\]*")$/;
+const TRIPLE_QUOTES = ['"'.repeat(3), "'".repeat(3)];
+
+/**
+ * The `pytest.raises` expectation that line `lineNo` (1-based) of the selected test is inside, read from
+ * the test file's text. Only two exact shapes are accepted, and everything else is refused (null), so a
+ * shape this cannot read for certain is never counted:
+ *
+ *  - the with form: the line is in the body of `with pytest.raises(...):` or `with pytest.raises(...) as name:`,
+ *    where that call is the statement's only context manager, the whole header is on one line and nothing
+ *    but a comment follows its colon. The failing line is a body line, never the header.
+ *  - the call form: the line is, alone, `pytest.raises(X, callable, plain arguments...)`, where `callable` is
+ *    a plain name or a lambda and nothing in the statement runs a call before `pytest.raises` does. The
+ *    caller must also see a deeper frame than the test's own (the exception came from inside the callable).
+ *
+ * Refused outright: a file where `pytest` is not the imported module, a bare `raises`, a conditional or
+ * second context manager, the call inside another expression, and any test whose text from its `def` down
+ * to the failing line holds a triple-quoted string, a backslash continuation or a tab in its indentation
+ * (reading by indentation is only sound without them).
+ */
+function raisesExpectationAt(source, lineNo, testName) {
+  const lines = source.split("\n");
+  if (lineNo < 1 || lineNo > lines.length) return null;
+  if (!pytestIsPytest(lines)) return null;
+  const own = lines[lineNo - 1];
+  if (/getfixturevalue/.test(own)) return null;
+
+  // The test function around the line: the nearest `def` above it that is indented less. Its signature
+  // may run over several lines; after it, every code line down to the failing line is indented deeper.
+  let defAt = -1;
+  for (let at = lineNo - 2; at >= 0; at--) {
+    const def = /^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(lines[at]);
+    if (!def || indentOf(lines[at]) >= indentOf(own)) continue;
+    if (def[1] !== testName) return null;
+    defAt = at;
+    break;
+  }
+  if (defAt < 0) return null;
+  const defIndent = indentOf(lines[defAt]);
+  for (let at = defAt; at < lineNo; at++) {
+    const line = lines[at];
+    if (TRIPLE_QUOTES.some((quotes) => line.includes(quotes)) || /\\\s*$/.test(line) || /^\s*\t/.test(line)) return null;
+  }
+  let depth = 0;
+  let signatureEnd = -1;
+  for (let at = defAt; at < lineNo - 1 && signatureEnd < 0; at++) {
+    const code = lines[at].replace(/#.*$/, "");
+    for (const ch of code) {
+      if (ch === "(" || ch === "[" || ch === "{") depth++;
+      else if (ch === ")" || ch === "]" || ch === "}") depth--;
+    }
+    if (depth === 0 && /:\s*$/.test(code)) signatureEnd = at;
+  }
+  if (signatureEnd < 0) return null;
+  for (let at = signatureEnd + 1; at < lineNo; at++) {
+    const line = lines[at];
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    if (indentOf(line) <= defIndent) return null;
+  }
+
+  // The call form: the whole statement, alone on the failing line.
+  const callLine = /^(\s*)pytest\.raises\(/.exec(own);
+  if (callLine) {
+    const call = callAt(own, callLine[0].length - 1);
+    if (!call || !/^\s*(?:#.*)?$/.test(own.slice(call.end + 1))) return null;
+    const [expected, callable, ...rest] = call.args;
+    if (!expected || !callable || !PLAIN_EXPECTED.test(expected)) return null;
+    if (!(/^lambda\b/.test(callable) || /^[A-Za-z_][A-Za-z0-9_.]*$/.test(callable))) return null;
+    // After a lambda the remaining text is its body; otherwise each further argument must be plain.
+    if (!/^lambda\b/.test(callable) && !rest.every((arg) => PLAIN_ARGUMENT.test(arg))) return null;
+    return { expected, form: "call" };
+  }
+
+  // The with form: walk up through the lines indented deeper than the candidate header.
+  let limit = indentOf(own);
+  for (let at = lineNo - 2; at > signatureEnd; at--) {
+    const line = lines[at];
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
+    const indent = indentOf(line);
+    if (indent >= limit) continue;
+    limit = indent;
+    if (/^\s*(?:async\s+)?def\b/.test(line) || /^\s*class\b/.test(line) || /\blambda\b/.test(line)) return null;
+    const header = /^(\s*)with\s+pytest\.raises\(/.exec(line);
+    if (!header) continue;
+    const call = callAt(line, header[0].length - 1);
+    if (!call || call.args.length === 0) return null;
+    if (!/^\s*(?:as\s+[A-Za-z_][A-Za-z0-9_]*\s*)?:\s*(?:#.*)?$/.test(line.slice(call.end + 1))) return null;
+    return { expected: call.args[0], form: "with" };
+  }
+  return null;
+}
+
+/**
+ * Proof rule v7: the selected test failed because an exception other than the one its own
+ * `pytest.raises` block expects travelled out of that block. Returns what was expected and what was
+ * raised, or null. `testFile` is the test's path as pytest prints it; `source` is that file's text.
+ */
+function raisedOtherException(normalized, nodeid, source) {
+  if (typeof source !== "string") return null;
+  const parts = nodeid.split("::");
+  const testFile = parts[0].replace(/\\/g, "/");
+  const testName = parts[parts.length - 1].replace(/\[.*\]$/, "");
+  // The first failure's section: after pytest's FAILURES line and that failure's own header line
+  // (underscores around the test's name; a long name leaves a single underscore each side), up to
+  // the next failure's header or the next line of equals signs.
+  const failures = /(?:^|\n)=+ FAILURES =+\n/.exec(normalized);
+  if (!failures) return null;
+  const afterFailures = normalized.slice(failures.index + failures[0].length);
+  const header = /^_+ [^\n]+ _+\n/.exec(afterFailures);
+  if (!header) return null;
+  const rest = afterFailures.slice(header[0].length);
+  const nextAt = rest.search(/\n(?:_+ [^\n]+ _+|=+ [^\n]+ =+)(?:\n|$)/);
+  const whole = nextAt < 0 ? rest : rest.slice(0, nextAt);
+  // A chained exception prints one traceback per link. The exception that left the test is the last one.
+  const links = whole.split(/\n(?:During handling of the above exception, another exception occurred:|The above exception was the direct cause of the following exception:)\n/);
+  const section = links[links.length - 1];
+  // pytest's short traceback writes the exception as `E   Name: message` with three spaces; the lines of an
+  // assertion's explanation are indented further and are not exception lines.
+  const firstE = /(?:^|\n)E {3}([A-Za-z_][A-Za-z0-9_.]*)(?::|\n|$)/.exec(section);
+  if (!firstE) return null;
+  const raised = firstE[1];
+  const shortName = raised.split(".").pop();
+  if (NOT_A_RAISED_EXCEPTION.test(raised) || NOT_A_RAISED_EXCEPTION.test(shortName) || shortName === "AssertionError") return null;
+  const frame = new RegExp(`(?:^|\\n)([^\\n:]*?):(\\d+): in ${testName}(?:\\n|$)`);
+  const upToE = section.slice(0, firstE.index);
+  const hit = frame.exec(upToE);
+  if (!hit) return null;
+  const framePath = hit[1].trim().replace(/\\/g, "/");
+  if (!(framePath === testFile || testFile.endsWith(`/${framePath}`) || framePath.endsWith(`/${testFile}`))) return null;
+  const expectation = raisesExpectationAt(source, Number(hit[2]), testName);
+  if (!expectation) return null;
+  // The call form: the exception must come from inside the callable, so a frame deeper than the test's own exists.
+  // An error raised while the statement's own arguments were evaluated has the test's frame as its last one.
+  if (expectation.form === "call" && !/(?:^|\n)[^\n:]+:\d+: in [^\n]+(?:\n|$)/.test(upToE.slice(hit.index + hit[0].length - 1))) return null;
+  return { expected: expectation.expected, raised, form: expectation.form, line: Number(hit[2]) };
+}
+
+function classifyPytest(run, nodeid, testSource) {
   if (run.timedOut) return { kind: "otherError", reason: "pytest timed out" };
   if (run.exitCode === 0) return { kind: "passed" };
   const normalized = withoutCapturedSections(run.output.replace(/\r/g, ""));
@@ -485,10 +676,16 @@ function classifyPytest(run, nodeid) {
   // `with pytest.raises(X):` is the test's own stated expectation. When the block ends without raising,
   // pytest reports `Failed: DID NOT RAISE <X>`: that expectation failed, exactly as an `assert` would.
   // Any other `Failed:` (pytest.fail, a time-out plugin) is not this and stays an error.
-  if (run.exitCode === 1 && failedTarget && didNotRaise(normalized)) return { kind: "assertionFailure" };
-  if (exceptionLine && exceptionLine[1] !== "AssertionError" && !exceptionLine[1].endsWith(".AssertionError")) return { kind: "otherError", reason: "pytest failure raised before a trusted assertion mismatch" };
+  if (run.exitCode === 1 && failedTarget && didNotRaise(normalized)) return { kind: "assertionFailure", catch: "did_not_raise" };
+  if (exceptionLine && exceptionLine[1] !== "AssertionError" && !exceptionLine[1].endsWith(".AssertionError")) {
+    // Rule v7: the test said "this raises X" and, inside that same `pytest.raises` block, something
+    // else was raised. The test's stated expectation failed, as with DID NOT RAISE.
+    const other = run.exitCode === 1 && failedTarget ? raisedOtherException(normalized, nodeid, testSource) : null;
+    if (other) return { kind: "assertionFailure", catch: "raised_other_exception", expected: other.expected, raised: other.raised };
+    return { kind: "otherError", reason: "pytest failure raised before a trusted assertion mismatch" };
+  }
   const assertionLike = /\bAssertionError\b|(^|\n)E\s+assert\s/m.test(normalized);
-  if (run.exitCode === 1 && failedTarget && assertionLike) return { kind: "assertionFailure" };
+  if (run.exitCode === 1 && failedTarget && assertionLike) return { kind: "assertionFailure", catch: "assertion" };
   return { kind: "otherError", reason: "pytest failure was not a trusted assertion failure" };
 }
 
@@ -637,15 +834,19 @@ function main() {
     // The equivalent mode changes nothing, so it carries no marker: its reach is unknown.
     const reachFile = mutation.changed === false ? null : createReachFile(tmp);
     const mutant = runPytest(reachFile ? { ...plan, env: { ...plan.env, [REACH_ENV]: reachFile } } : plan, relativeTest, args.timeoutMs);
-    const mutantClass = classifyPytest(mutant, relativeTest);
+    // The test file as the mutant run saw it, for rule v7's reading of `pytest.raises` blocks.
+    let mutantTestSource;
+    try { mutantTestSource = readFileSync(path.join(copiedProjectRoot, relativeTest.split("::")[0]), "utf8"); } catch { mutantTestSource = undefined; }
+    const mutantClass = classifyPytest(mutant, relativeTest, mutantTestSource);
     const proven = mutantClass.kind === "assertionFailure";
+    const otherRaised = proven && mutantClass.catch === "raised_other_exception";
     const survived = mutantClass.kind === "passed";
     const reach = survived ? readReach(reachFile, path.join(copiedProjectRoot, relativeTest.split("::")[0])) : undefined;
     emit({
       status: proven ? "proven" : survived ? (reach === "ran" ? "associated_survived" : reach === "never_ran" ? "not_exercised" : "reach_unknown") : "unrunnable",
       proven,
       ...(reach ? { reach } : {}),
-      reason: proven ? "mutant failed at a trusted pytest assertion" : survived ? (reach === "ran" ? "mutant survived" : reach === "never_ran" ? `not exercised: this test never runs ${args.func}` : `reach unknown: could not check whether this test runs ${args.func}`) : mutant.timedOut ? "the mutated code ran past the time limit" : mutantClass.reason,
+      reason: proven ? (otherRaised ? `mutant failed inside the test's pytest.raises block: expected ${mutantClass.expected}, a different exception was raised: ${mutantClass.raised}` : "mutant failed at a trusted pytest assertion") : survived ? (reach === "ran" ? "mutant survived" : reach === "never_ran" ? `not exercised: this test never runs ${args.func}` : `reach unknown: could not check whether this test runs ${args.func}`) : mutant.timedOut ? "the mutated code ran past the time limit" : mutantClass.reason,
       runner: "pytest",
       timeoutMs: args.timeoutMs,
       replacementMode: args.mode,
@@ -655,7 +856,7 @@ function main() {
       func: args.func,
       target_import: targetImport,
       baseline: { exitCode: baseline.exitCode, timedOut: baseline.timedOut },
-      mutant: { exitCode: mutant.exitCode, timedOut: mutant.timedOut, assertionFailure: proven, failureSummary: proven ? "" : summarize(mutant) },
+      mutant: { exitCode: mutant.exitCode, timedOut: mutant.timedOut, assertionFailure: proven, ...(proven && mutantClass.catch ? { catchKind: mutantClass.catch } : {}), ...(otherRaised ? { expected: mutantClass.expected, raised: mutantClass.raised } : {}), failureSummary: proven ? "" : summarize(mutant) },
       mutation: { sentinel: mutation.sentinel, source: mutation.sentinel_source },
       diagnostics: diagnostic(mutant, diagnosticFailureClass(mutant, mutantClass, "mutant"))
     }, args.json);
