@@ -466,7 +466,7 @@ export function opActionsRun(opts: ActionsRunOptions, deps: ActionsRunDeps): Act
 
     // 6. The graph at the merged commit, then the functions this change touched.
     (deps.analyze ?? opAnalyze)(repo, { source: repo, suppressProgress: true }, { clock: deps.clock, env });
-    const changed = opChangedTargets(repo, { base: change.base, merged: change.merged, range: change.mode === "range" }, { git });
+    const changed = opChangedTargets(repo, { base: change.base, merged: change.merged, range: change.mode === "range", tsjsOnly: true }, { git });
     if (changed.status !== "ok") {
       end("blocked", changed.refused, changed.message);
       return;
