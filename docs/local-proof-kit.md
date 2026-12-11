@@ -674,9 +674,34 @@ never ran the function and no build was named, `opro prove` prints a hint saying
   (`sym:file.py#Class.method`). Without a class, or if it is still ambiguous, the proof is refused.
 - **A catch** is a failure of the selected test at its own assertion: pytest reports an
   `AssertionError`, or the test's own `pytest.raises(...)` block ends without raising
-  (`Failed: DID NOT RAISE`). Any other error, including `pytest.fail`, is not a catch. The second
-  form is new in proof rule `orangepro.targeted_mutation_oracle.v6`; a result records the rule it was
-  judged under (`oracle_version`), and the first run after upgrading is a full run.
+  (`Failed: DID NOT RAISE`), or a different exception than the one the block expects is raised
+  inside that block. Any other error, including `pytest.fail`, is not a catch.
+- **A different exception inside `pytest.raises`** (proof rule
+  `orangepro.targeted_mutation_oracle.v7`). The test says "this raises `X`"; with the fault, the
+  code raised `Y` in that same place and the test failed. It counts when the test passed on the
+  original code and the failing line of the selected test has one of two exact shapes, read from
+  the test file's text:
+  - it is in the body of `with pytest.raises(...):` or `with pytest.raises(...) as name:`, where
+    that call is the statement's only context manager and the header is one line;
+  - it is, alone on its line, `pytest.raises(X, callable, plain arguments...)`, where the callable
+    is a plain name or a lambda, and the exception came from inside the callable.
+
+  Everything else is not counted, so a shape that cannot be read for certain is never a catch:
+  an exception raised before or after the block, on the header line, or in a fixture; pytest's own
+  `Failed`, `Skipped` or `Exit`; an exception whose name says a wait ran out or was cancelled
+  (`TimeoutError`, `ReadTimeout`, `CancelledError` and the like); a conditional or second context
+  manager; a one-line `with ...: call()`; a bare `raises`, or a file where `pytest` is not the
+  imported module; a header spread over several lines; a test whose text down to that line holds a
+  triple-quoted string, a backslash continuation or a tab in its indentation; and `unittest`'s
+  `assertRaises`. Of a chained exception the last link is the one judged. A time-out raised under
+  an unrelated name (`queue.Empty`, a retry library's own error) is still counted: read
+  `catch_raised`. The claim is that the test notices this break; it says nothing about a break
+  that would still raise `X`.
+- **The kind of catch is recorded.** A Python proof result and its ledger record carry `catch_kind`:
+  `assertion`, `did_not_raise` or `raised_other_exception`, and for the last one `catch_expected`
+  and `catch_raised` when they are plain names. The HTML reports do not group proofs by kind.
+  A result records the rule it was judged under (`oracle_version`), and the first run after
+  upgrading is a full run.
 
 **A workspace, and a build after a change.** A repository of several packages often has a
 `node_modules` in each package and tests that import a sibling's built files.

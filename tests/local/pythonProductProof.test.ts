@@ -74,6 +74,39 @@ describe("Python dynamic proof product integration", () => {
     });
   });
 
+  it("records how the test caught the fault, and keeps only plain names for a different exception", () => {
+    const W = makeTempDir();
+    writeFileSync(join(W, "app.py"), "def answer():\n    return 42\n", "utf8");
+    writeFileSync(join(W, "test_app.py"), "from app import answer\n\ndef test_answer():\n    assert answer() == 42\n", "utf8");
+    opInit(W, deps);
+    opAnalyze(W, { source: W }, deps);
+    const proveWith = (mutant: Record<string, unknown>) =>
+      opDynamicProof(W, { target_symbol: "sym:app.py#answer", test_path: "test_app.py::test_answer", replacement: "return 0", runner: "pytest" }, {
+        ...deps,
+        dynamicProofRunner: vi.fn(() => ({
+          stdout: JSON.stringify({ status: "proven", proven: true, reason: "x", runner: "pytest", baseline: { exitCode: 0, timedOut: false }, mutant: { exitCode: 1, timedOut: false, assertionFailure: true, ...mutant }, test: "test_app.py::test_answer", target: "app.py", func: "answer" }),
+          stderr: "",
+          exitCode: 0
+        }))
+      });
+
+    const other = proveWith({ catchKind: "raised_other_exception", expected: "HTTPException", raised: "errors.CredentialEncryptionError" });
+    expect(other.record.dynamic_proof).toMatchObject({ catch_kind: "raised_other_exception", catch_expected: "HTTPException", catch_raised: "errors.CredentialEncryptionError", oracle_version: "orangepro.targeted_mutation_oracle.v7" });
+    expect(other.oracle.mutant).toMatchObject({ catch_kind: "raised_other_exception" });
+
+    const quoted = proveWith({ catchKind: "raised_other_exception", expected: "ValueError, match='secret 123'", raised: "TypeError" });
+    expect(quoted.record.dynamic_proof?.catch_kind).toBe("raised_other_exception");
+    expect(quoted.record.dynamic_proof?.catch_expected).toBeUndefined();
+    expect(quoted.record.dynamic_proof?.catch_raised).toBe("TypeError");
+
+    expect(proveWith({ catchKind: "did_not_raise" }).record.dynamic_proof?.catch_kind).toBe("did_not_raise");
+    const unknown = proveWith({ catchKind: "something_else" }).record.dynamic_proof;
+    expect(unknown?.catch_kind).toBeUndefined();
+    const unlabelled = proveWith({}).record.dynamic_proof;
+    expect(unlabelled?.mutant_failed_assertion).toBe(true);
+    expect(unlabelled?.catch_kind).toBeUndefined();
+  });
+
   it("refuses pytest for non-Python targets", () => {
     const W = makeTempDir();
     writeFileSync(join(W, "package.json"), JSON.stringify({ name: "fixture" }), "utf8");

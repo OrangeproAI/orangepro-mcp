@@ -38,6 +38,13 @@ export interface DynamicProofCertificate {
    * on records written before the reach marker: those read as "unknown", never as a miss.
    */
   reach?: "ran" | "never_ran" | "unknown";
+  /**
+   * Python only, from proof rule v7 on: how the test caught the fault. `raised_other_exception`
+   * means the test's own `pytest.raises` block met a different exception than the one it expects.
+   */
+  catch_kind?: "assertion" | "did_not_raise" | "raised_other_exception";
+  catch_expected?: string;
+  catch_raised?: string;
   /** Proof implementation identity; metadata only, never a substitute for a killed mutation. */
   oracle_version?: string;
   run_fingerprint?: string;

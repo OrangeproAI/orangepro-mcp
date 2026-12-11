@@ -397,7 +397,7 @@ export interface DynamicProofOracleSummary {
   target?: string;
   method?: string;
   baseline?: { exitCode?: number; timedOut?: boolean; failureSummary?: string | null };
-  mutant?: { exitCode?: number; timedOut?: boolean; assertionFailure?: boolean };
+  mutant?: { exitCode?: number; timedOut?: boolean; assertionFailure?: boolean; catchKind?: string; expected?: string; raised?: string };
   /** What to try next when the original run could not load its packages (JS/TS proof script). */
   hint?: string;
   /** The workspace package the proof ran from when the given root named no test runner. */
@@ -2526,6 +2526,7 @@ export function opDynamicProof(
     test_path: oracle.test ?? testRel,
     mutant_status: oracle.status,
     ...(oracle.reach ? { reach: oracle.reach } : {}),
+    ...(mutantFailedAssertion ? catchFields(oracle.mutant) : {}),
     oracle_version: PROOF_ORACLE_VERSION,
     run_fingerprint: artifactIdentity.run_fingerprint,
     ...(proofDiagnostics ? proofDiagnostics : {})
@@ -2578,7 +2579,7 @@ export function opDynamicProof(
         : undefined,
       mutant: oracle.mutant
         // The faulty run's own failure text is never returned: an assertion message can quote the repository's data.
-        ? { exitCode: oracle.mutant.exitCode, timedOut: oracle.mutant.timedOut, assertionFailure: oracle.mutant.assertionFailure }
+        ? { exitCode: oracle.mutant.exitCode, timedOut: oracle.mutant.timedOut, assertionFailure: oracle.mutant.assertionFailure, ...(oracle.mutant.assertionFailure === true ? catchFields(oracle.mutant) : {}) }
         : undefined,
       // What to try next when the original run could not load its packages, and the package the proof
       // ran from when the given root named no test runner. Both return-only.
@@ -2587,6 +2588,25 @@ export function opDynamicProof(
       medianProofMs: oracle.medianProofMs,
       ...(typeof oracle.timeoutMs === "number" ? { timeoutMs: oracle.timeoutMs } : {})
     }
+  };
+}
+
+/**
+ * How a Python test caught the fault, as the proof script judged it: at an `assert`, because its
+ * `pytest.raises` block ended without raising, or because a different exception was raised inside
+ * that block (proof rule v7). The last kind also records what was expected and what was raised:
+ * names as written in the code, kept only when they are plain names (no message text, no data).
+ */
+const CATCH_KINDS = ["assertion", "did_not_raise", "raised_other_exception"] as const;
+const PLAIN_EXCEPTION_TEXT = /^[A-Za-z_][A-Za-z0-9_.,() ]{0,119}$/;
+function catchFields(mutant: { catchKind?: string; expected?: string; raised?: string } | undefined): Pick<DynamicProofCertificate, "catch_kind" | "catch_expected" | "catch_raised"> {
+  const kind = CATCH_KINDS.find((known) => known === mutant?.catchKind);
+  if (!kind) return {};
+  if (kind !== "raised_other_exception") return { catch_kind: kind };
+  return {
+    catch_kind: kind,
+    ...(typeof mutant?.expected === "string" && PLAIN_EXCEPTION_TEXT.test(mutant.expected) ? { catch_expected: mutant.expected } : {}),
+    ...(typeof mutant?.raised === "string" && PLAIN_EXCEPTION_TEXT.test(mutant.raised) ? { catch_raised: mutant.raised } : {})
   };
 }
 

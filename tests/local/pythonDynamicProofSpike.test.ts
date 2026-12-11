@@ -627,6 +627,101 @@ describe.skipIf(!HAS_UV)("python proof: a fault for any return type", () => {
     } finally { rmSync(fixture, { recursive: true, force: true }); }
   }, TEST_TIMEOUT);
 
+  // Proof rule v7: an exception other than the expected one, raised inside the test's own pytest.raises block.
+  it("counts a different exception raised inside the test's pytest.raises block, and names the kind", () => {
+    const fixture = project("import pytest\nfrom app import make\n\ndef test_refuses_negative():\n    with pytest.raises(ValueError):\n        make(-1) < make(-2)\n");
+    try {
+      const verdict = prove(fixture, "test_refuses_negative");
+      expect(verdict.status).toBe("proven");
+      expect(verdict.mutant).toMatchObject({ assertionFailure: true, catchKind: "raised_other_exception", expected: "ValueError", raised: "TypeError" });
+      expect(verdict.reason).toBe("mutant failed inside the test's pytest.raises block: expected ValueError, a different exception was raised: TypeError");
+      // The change-nothing control proves nothing.
+      const control = runSpike(fixture, { test: "tests/test_app.py::test_refuses_negative", target: "app.py", func: "make", mode: "equivalent" });
+      expect(control.proven).toBe(false);
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("names the two older kinds of catch as well", () => {
+    const fixture = project("import pytest\nfrom app import make\n\ndef test_total():\n    assert make(5).total == 5\n\ndef test_refuses_negative():\n    with pytest.raises(ValueError):\n        make(-1)\n");
+    try {
+      expect(prove(fixture, "test_total").mutant.catchKind).toBe("assertion");
+      expect(prove(fixture, "test_refuses_negative").mutant.catchKind).toBe("did_not_raise");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("reads a test whose signature runs over several lines, in a class, with parameters", () => {
+    const tests = "import pytest\nfrom app import make\n\nclass TestMake:\n    @pytest.mark.parametrize(\n        \"total\",\n        [\n            pytest.param(-1, id=\"minus-one\"),\n            pytest.param(-2, id=\"minus-two\"),\n        ],\n    )\n    def test_refuses_negative(\n        self, total\n    ):\n        limit = 0\n        with pytest.raises(ValueError) as exc:\n            make(total) < make(\n                limit\n            )\n        assert exc.value\n";
+    const fixture = project(tests);
+    try {
+      const verdict = runSpike(fixture, { test: "tests/test_app.py::TestMake::test_refuses_negative", target: "app.py", func: "make" });
+      expect(verdict.status).toBe("proven");
+      expect(verdict.mutant).toMatchObject({ catchKind: "raised_other_exception", expected: "ValueError", raised: "TypeError" });
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("reads a chained exception by its last link: the exception that left the block", () => {
+    const tests = "import pytest\nfrom app import make\n\ndef test_chain():\n    with pytest.raises(ValueError):\n        try:\n            raise KeyError('inner')\n        except KeyError:\n            make(-1) < make(-2)\n";
+    const fixture = project(tests);
+    try {
+      const verdict = prove(fixture, "test_chain");
+      expect(verdict.status).toBe("proven");
+      expect(verdict.mutant).toMatchObject({ catchKind: "raised_other_exception", expected: "ValueError", raised: "TypeError" });
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("does not count a chained exception whose last link was raised outside the block", () => {
+    const tests = "import pytest\nfrom app import make\n\ndef test_chain_outside():\n    try:\n        with pytest.raises(ValueError):\n            make(-1) < make(-2)\n    except TypeError:\n        raise RuntimeError('wrapped')\n";
+    const fixture = project(tests);
+    try {
+      const verdict = prove(fixture, "test_chain_outside");
+      expect(verdict.proven).toBe(false);
+      expect(verdict.status).toBe("unrunnable");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("does not count a raises block that belongs to another function than the selected test", () => {
+    const tests = "import pytest\nfrom app import make\n\ndef check():\n    with pytest.raises(ValueError):\n        make(-1) < make(-2)\n\ndef test_uses_helper():\n    check()\n";
+    const fixture = project(tests);
+    try {
+      const verdict = prove(fixture, "test_uses_helper");
+      expect(verdict.proven).toBe(false);
+      expect(verdict.status).toBe("unrunnable");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("counts the call form pytest.raises(X, callable) the same way", () => {
+    const fixture = project("import pytest\nfrom app import make\n\ndef test_call_form():\n    pytest.raises(ValueError, lambda: make(-1) < make(-2))\n");
+    try {
+      const verdict = prove(fixture, "test_call_form");
+      expect(verdict.status).toBe("proven");
+      expect(verdict.mutant.catchKind).toBe("raised_other_exception");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
+  it("does not count an exception raised before the block, after it, or inside a raises that is not pytest's", () => {
+    const before = "import pytest\nfrom app import make\n\ndef test_before():\n    sorted([make(3), make(4)], key=lambda o: o.total)\n    with pytest.raises(ValueError):\n        make(-1)\n";
+    const after = "import pytest\nfrom app import make\n\ndef test_after():\n    with pytest.raises(ZeroDivisionError):\n        1 / 0\n    # the block has ended\n    sorted([make(3), make(4)], key=lambda o: o.total)\n";
+    const own = "from contextlib import contextmanager\nfrom app import make\n\n@contextmanager\ndef raises(kind):\n    try:\n        yield\n    except kind:\n        return\n    raise RuntimeError('nothing raised')\n\ndef test_own_raises():\n    with raises(ValueError):\n        make(-1) < make(-2)\n";
+    for (const [tests, name] of [[before, "test_before"], [after, "test_after"], [own, "test_own_raises"]] as const) {
+      const fixture = project(tests);
+      try {
+        const verdict = prove(fixture, name);
+        expect(verdict.proven, name).toBe(false);
+        expect(verdict.status, name).toBe("unrunnable");
+        expect(verdict.reason, name).toBe("pytest failure raised before a trusted assertion mismatch");
+      } finally { rmSync(fixture, { recursive: true, force: true }); }
+    }
+  }, TEST_TIMEOUT * 3);
+
+  it("does not count pytest.fail inside the block", () => {
+    const fixture = project("import pytest\nfrom app import make\n\ndef test_fail_inside():\n    with pytest.raises(ValueError):\n        if not make(5):\n            pytest.fail('no order')\n        make(-1)\n");
+    try {
+      const verdict = prove(fixture, "test_fail_inside");
+      expect(verdict.proven).toBe(false);
+      expect(verdict.status).toBe("unrunnable");
+    } finally { rmSync(fixture, { recursive: true, force: true }); }
+  }, TEST_TIMEOUT);
+
   it("picks the function inside the symbol's class when the name occurs twice, and stays refused without the class", () => {
     const fixture = tempPythonProject({
       "pyproject.toml": UV_PROJECT,
