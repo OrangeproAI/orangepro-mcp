@@ -6,6 +6,8 @@ import ts from "typescript";
 import { GENERATED_CODE_REASON, isNonProductPath, languageOf, roleOf } from "./analyze/classify.js";
 import { parseErrorCount, type NotSupportedEntry } from "./analyze/exportShapes.js";
 import { extractSymbolsWithMeta, listFunctionSites } from "./analyze/symbols.js";
+import { treeSitterReady } from "./analyze/treeSitter/engine.js";
+import { describePythonTarget, parsePythonSource } from "./changedTargetsPython.js";
 import {
   TARGET_RECORD_VERSION,
   TARGET_UNCERTAINTIES,
@@ -60,6 +62,11 @@ export const gitBytes: GitBytes = (cwd, args) => {
 };
 
 export interface ChangedTargetsOptions {
+  /**
+   * Map JavaScript and TypeScript only, as before Python was read: a Python file is
+   * `other_language`. For a caller whose next steps exist for those two languages only.
+   */
+  tsjsOnly?: boolean;
   base?: string;
   merged?: string;
   /** Accept a base that is an ancestor of merged but not its first parent; the output then says "range". */
@@ -108,6 +115,7 @@ export const FILE_ROW_CODES = [
   "file_not_scanned",
   "outside_scan_root",
   "other_language",
+  "grammar_unavailable",
   "file_deleted",
   "submodule",
   "mode_only"
@@ -141,6 +149,7 @@ export interface ChangedFileRow {
  *    reaches a counted caller that is not a function a record can bind.
  */
 export const UNKNOWN_BLOCK_CODES = [
+  "parse_error",
   "symbol_removed",
   "comment_changes_code",
   "unsupported_shape",
@@ -241,7 +250,9 @@ const BLOCK_DIFF_ARGS = [
 const SUBMODULE_MODE = "160000";
 /** Written next to `.orangepro/` by workspace init (workspace.ts). */
 const WORKSPACE_IGNORE_FILE = ".orangeproignore";
-const PACKAGE_MANIFEST = "package.json";
+const PACKAGE_MANIFESTS = ["package.json"];
+/** What marks the root of a Python package or project. */
+const PYTHON_MANIFESTS = ["pyproject.toml", "setup.py", "setup.cfg"];
 const HELPER_MAX_STEPS = 2;
 const MAX_REFUSAL_PATHS = 20;
 const HEX_ID_RE = /^[0-9a-f]{4,64}$/i;
@@ -308,7 +319,7 @@ function blobId(bytes: Buffer, idLength: number): string {
   return createHash(idLength === 64 ? "sha256" : "sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-interface SiteSpan {
+export interface SiteSpan {
   name: string;
   /** `other`: a symbol with no function node that is not a class (a const bound to a call result). */
   kind: "function" | "class" | "other";
@@ -323,7 +334,7 @@ interface SiteSpan {
   owner?: string;
 }
 
-interface ParsedSource {
+export interface ParsedSource {
   sites: SiteSpan[];
   byName: Map<string, SiteSpan>;
   notSupported: NotSupportedEntry[];
@@ -340,6 +351,13 @@ interface ParsedSource {
   inDefinition(line: number): boolean;
   /** Every symbol of the file with its `@private` / `@internal` tag. Read on demand: it costs a second extraction. */
   privateTags(): Map<string, boolean>;
+  /** Python only: lines the grammar could not read. A change on or around one is never mapped. */
+  errorLines?: LineSpan[];
+  /**
+   * Python only: a line inside a function that is not a symbol (a second definition of a
+   * name, a lambda) is unknown even when a class is around it. A class is not what changed.
+   */
+  unboundFunctionsAreUnknown?: boolean;
 }
 
 /**
@@ -513,6 +531,16 @@ function parseSource(text: string, fileName: string): ParsedSource {
   };
 }
 
+/** The languages whose changed lines this command maps to functions. */
+function readLanguage(language: string | undefined): boolean {
+  return language === "typescript" || language === "javascript" || language === "python";
+}
+
+/** A file read with its own language's reader. Null only for Python when its grammar is not loaded. */
+function readSource(text: string, fileName: string): ParsedSource | null {
+  return languageOf(fileName) === "python" ? parsePythonSource(text) : parseSource(text, fileName);
+}
+
 /** The innermost functions a span test accepts; a class is the answer only when no function is. */
 function innermost(sites: SiteSpan[], inside: (span: LineSpan) => boolean): SiteSpan[] {
   for (const kind of ["function", "class"] as const) {
@@ -568,7 +596,8 @@ function mapBlock(hunk: Hunk, merged: ParsedSource, bound: SiteSpan[], base: Par
   const groups = new Set<string>();
   const probe = (first: number, last: number): void => {
     const inside = (span: LineSpan): boolean => span.start <= first && last <= span.end;
-    const owners = innermost(bound, inside);
+    const found = innermost(bound, inside);
+    const owners = merged.unboundFunctionsAreUnknown && found.some((owner) => owner.kind === "class") && merged.functionLike.some(inside) ? [] : found;
     if (owners.length > 0) {
       for (const owner of owners) names.add(owner.name);
       groups.add(owners.map((owner) => owner.name).join("\n"));
@@ -629,6 +658,15 @@ function mapBlock(hunk: Hunk, merged: ParsedSource, bound: SiteSpan[], base: Par
       if (!merged.byName.has(site.name) && removedCodeIn(Math.max(site.lines.start, hunk.old_start), Math.min(site.lines.end, oldLast))) removed.push(site.name);
     }
     if (removed.length > 0) unknown.add("symbol_removed");
+  }
+  // A syntax error on a changed line, or inside a definition the block maps to: where
+  // the definition starts and ends is then the parser's guess, so nothing is mapped.
+  if (merged.errorLines && merged.errorLines.length > 0) {
+    const reach: LineSpan[] = [{ start: hunk.new_start, end: Math.max(newLast, hunk.new_start + (hunk.new_count === 0 ? 1 : 0)) }];
+    for (const name of names) reach.push((merged.byName.get(name) as SiteSpan).lines);
+    if (merged.errorLines.some((error) => reach.some((span) => error.start <= span.end && span.start <= error.end))) {
+      return { names: [], unknown: new Set<UnknownBlockCode>(["parse_error"]), spansBoundary: false, removed: [], nonCode: false };
+    }
   }
   return {
     names: [...names].sort(byCodeUnit),
@@ -962,6 +1000,7 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
   const mapped = new Map<string, MappedFunction>();
   const parsedByRel = new Map<string, ParsedSource>();
 
+  const mappedLanguage = (language: string | undefined): boolean => readLanguage(language) && !(opts.tsjsOnly === true && language === "python");
   /** The row of a file whose lines are not read, in the order the first applicable cause is reported. */
   const unreadFile = (row: RawRow): FileRowCode | null => {
     if (row.oldMode === SUBMODULE_MODE || row.newMode === SUBMODULE_MODE) return "submodule";
@@ -972,7 +1011,9 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
     if (rel === null) return "file_not_scanned";
     const role = roleOf(rel);
     const language = languageOf(rel);
-    if (role === "other" || (role === "code" && language !== "typescript" && language !== "javascript")) return "other_language";
+    if (role === "other" || (role === "code" && !mappedLanguage(language))) return "other_language";
+    // Python is read with the grammar `opro analyze` loads. Without it the file is unknown, never guessed at.
+    if (role === "code" && language === "python" && !treeSitterReady("python")) return "grammar_unavailable";
     // Identical content under a new name, or a file that became a link (or stopped being one): no lines to read.
     return row.oldId === row.newId || row.status === "T" ? "no_text_diff" : null;
   };
@@ -980,7 +1021,7 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
     if (!path.startsWith(prefix)) return false;
     const rel = path.slice(prefix.length);
     const language = languageOf(rel);
-    return roleOf(rel) === "code" && (language === "typescript" || language === "javascript");
+    return roleOf(rel) === "code" && mappedLanguage(language);
   };
 
   for (const row of rows) {
@@ -1038,9 +1079,11 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
       if (baseBytes === null) return refuse("git_failed", "git could not read the base version of a changed file.", [basePath]);
       const baseRule = fileRuleRefusal(baseBytes);
       if (baseRule) return refuse(baseRule, ruleMessage(baseRule, "base"), [basePath]);
-      baseParsed = parseSource(baseBytes.toString("utf8"), basePath);
+      baseParsed = readSource(baseBytes.toString("utf8"), basePath);
+      if (baseParsed === null) return refuse("git_failed", "The base version of a changed file could not be parsed.", [basePath]);
     }
-    const mergedParsed = parseSource(mergedBytes.toString("utf8"), row.path);
+    const mergedParsed = readSource(mergedBytes.toString("utf8"), row.path);
+    if (mergedParsed === null) return refuse("git_failed", "A changed file could not be parsed.", [row.path]);
     parsedByRel.set(rel, mergedParsed);
     const idOf = (name: string): string => `sym:${rel}#${name}`;
     const bound = mergedParsed.sites.filter((site) => symbolNodes.has(idOf(site.name)));
@@ -1184,7 +1227,7 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
   const parsedOf = (rel: string, bytes: Buffer): ParsedSource | null => {
     let parsed = readable.get(rel);
     if (parsed === undefined) {
-      parsed = fileRuleRefusal(bytes) !== null ? null : (parsedByRel.get(rel) ?? parseSource(bytes.toString("utf8"), rel));
+      parsed = fileRuleRefusal(bytes) !== null ? null : (parsedByRel.get(rel) ?? readSource(bytes.toString("utf8"), rel));
       readable.set(rel, parsed);
       if (parsed) parsedByRel.set(rel, parsed);
     }
@@ -1332,19 +1375,21 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
 
   // ---- Records: every span and hash re-derived from the file, never copied from the graph ----
   const packageRoots = new Map<string, boolean>();
-  const hasManifest = (dir: string): boolean => {
-    let known = packageRoots.get(dir);
+  const hasManifest = (dir: string, manifests: string[]): boolean => {
+    const key = `${manifests[0]}\n${dir}`;
+    let known = packageRoots.get(key);
     if (known === undefined) {
-      known = git(["cat-file", "-e", `${merged}:${dir ? `${dir}/` : ""}${PACKAGE_MANIFEST}`], top) !== null;
-      packageRoots.set(dir, known);
+      known = manifests.some((manifest) => git(["cat-file", "-e", `${merged}:${dir ? `${dir}/` : ""}${manifest}`], top) !== null);
+      packageRoots.set(key, known);
     }
     return known;
   };
   const packageRootOf = (path: string): string => {
+    const manifests = languageOf(path) === "python" ? PYTHON_MANIFESTS : PACKAGE_MANIFESTS;
     let dir = path;
     do {
       dir = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : "";
-      if (hasManifest(dir)) return dir;
+      if (hasManifest(dir, manifests)) return dir;
     } while (dir !== "");
     return "";
   };
@@ -1353,8 +1398,9 @@ function mapChange(root: string, opts: ChangedTargetsOptions, deps: ChangedTarge
     const rel = fileOfSymbol(node);
     const bytes = recordFile(rel);
     if (!Buffer.isBuffer(bytes)) return bytes;
-    const described = describeTarget(bytes, nameInId(node.external_id), { helpers: true });
+    const described = languageOf(rel) === "python" ? describePythonTarget(bytes, nameInId(node.external_id)) : describeTarget(bytes, nameInId(node.external_id), { helpers: true });
     if (!described.ok) {
+      if (described.refused === "grammar_unavailable") return refuse("record_failed", "The Python grammar is not loaded, so a record cannot be built.", [gitPathOf(rel)]);
       if (described.refused === "not_utf8" || described.refused === "line_rule_mismatch") {
         return refuse(described.refused, "A file needed for a record cannot be read as text with git's line numbers.", [gitPathOf(rel)]);
       }

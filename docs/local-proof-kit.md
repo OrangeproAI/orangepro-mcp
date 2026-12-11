@@ -66,7 +66,7 @@ opro jobs [<id>]                # list background jobs, or show one (status + ou
 opro explain <generated_test_id># which evidence anchors grounded a test
 opro update                     # incremental, non-destructive refresh
 opro changed --base main        # changed files + affected behaviors/tests
-opro changed-targets --base <sha> --merged <sha>   # read-only: map a merged change's lines to exact functions (JS/TS)
+opro changed-targets --base <sha> --merged <sha>   # read-only: map a merged change's lines to exact functions (JS/TS, Python)
 opro probe-fault --target-record <file> (--fault <operator>@<byte> | --fault-edit <file.json>) --oracle <file> --fixture <file> --tests <files> --witness <file>
                                 # one exact fault, the named existing tests on an original and a faulty copy, inside a container
 opro test-brief --from-run <run>  # for a fault the existing tests missed: what a coding agent needs to write one new test
@@ -330,6 +330,36 @@ confirmed on raw bytes is refused with the reason: an arrow without a body in br
 return type or type parameter written with braces, or an unbalanced brace inside a string,
 regex or comment in the body. Changes proposed by other components use the same location
 format (`src/local/contracts/location.ts`).
+
+**Python.** `opro changed-targets` reads Python files as well, with the grammar `opro analyze`
+uses; no Python is started and nothing from the repository runs. A changed line maps to
+the function or method that holds it, named as in the graph (`name`, `Class.method`). The
+details that differ from JavaScript:
+
+- A line inside a function defined in another function belongs to the function around it.
+- A decorator line belongs to the function it decorates, and the record's exact bytes include
+  the decorators.
+- A change that touches only a docstring (of a function, a class or the module) is not code,
+  like a comment. A program that reads `__doc__` at run time is the exception this misses.
+- When one file defines a name twice (a property and its setter, `typing.overload`
+  variants), the graph keeps the first. A change inside a later one is reported as `unknown`.
+  A class is never a target.
+- A lambda bound to a name is `unknown`.
+- A function's span ends at its last line of code or docstring: comments after it are not part
+  of it.
+- Where the grammar reports a syntax error on a changed line, or inside the function a block
+  maps to, the block is `unknown: parse_error` and nothing is mapped. The grammar does not read
+  every valid file (a call written `match(x)` as a statement is one case), and it accepts some
+  wrong indentation without an error. If the grammar cannot be loaded, each Python file is
+  `unknown: grammar_unavailable`.
+- The package root of a Python record is the nearest folder with a `pyproject.toml`, `setup.py`
+  or `setup.cfg`.
+
+For a Python target the next step is `opro prove --target-symbol <id> --test <test>` by name: a
+target record is checked only for JavaScript and TypeScript, and `probe-fault`, `test-brief`,
+`verify-test`, `export-tests` and `actions-run` are JavaScript and TypeScript only
+(`actions-run` maps those two languages only, so a Python file never takes one of its target
+places). Go and Java files are still `unknown: other_language`.
 
 An approved expected behavior holds for the function's exact bytes. If the function's code, its file or the commit changes, the approval no longer applies. If only the function's place in the ranking moves, it still applies, and the receipt records both the rank at approval and the current rank.
 

@@ -172,7 +172,7 @@ Usage:
   opro update [--force] [--json]
   opro changed --base <ref> [--json]
   opro changed-targets --base <sha> --merged <sha> [--range] [--limit 3] [--json]
-    # read-only: maps the lines one merged change touched to exact functions and prints a target record for each selected one;
+    # read-only: maps the lines one merged change touched to exact functions (JavaScript, TypeScript, Python) and prints a target record for each selected one;
     # needs the graph, HEAD and a clean checkout at the merged commit; --range accepts a base that is not its first parent
   opro probe-fault --target-record <file> (--fault <operator>@<byte> | --fault-edit <file.json>) --oracle <file> --fixture <fixture-manifest.json> (--tests <file>[,<file>…] | --full-suite) --witness <file> [--full-suite] [--max-candidates <n>] [--accept-supplied-approvals] [--rationale <text>] [--allow-proposed-oracle] [--json]
     # one exact fault inside a bound target, run against the named existing tests on an original and a faulty copy,
@@ -346,6 +346,8 @@ async function main(): Promise<number> {
   if (command === "start" || command === "roast" || command === "analyze" || command === "update" || command === "generate" || command === "record" || command === "prove" || command === "prove-loop" || command === "actions-run") {
     await preloadTreeSitter(treeSitterLanguages());
   }
+  // changed-targets reads Python files with the same grammar the analyzer used.
+  if (command === "changed-targets") await preloadTreeSitter(["python"]);
 
   switch (command) {
     case "start": {

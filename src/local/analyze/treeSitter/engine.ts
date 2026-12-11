@@ -425,7 +425,7 @@ function nodeLines(node: Node): Pick<ExtractedSymbol, "start_line" | "end_line">
  * Nearest lexical Python class for a function. A function boundary reached first
  * means this is a nested local function, not a class method.
  */
-function pythonOwnerClass(node: Node): string | undefined {
+export function pythonOwnerClass(node: Node): string | undefined {
   const owners: string[] = [];
   let parent = node.parent;
   while (parent) {
@@ -439,7 +439,7 @@ function pythonOwnerClass(node: Node): string | undefined {
   return owners.length > 0 ? owners.join(".") : undefined;
 }
 
-function hasPythonFunctionAncestor(node: Node): boolean {
+export function hasPythonFunctionAncestor(node: Node): boolean {
   let parent = node.parent;
   while (parent) {
     if (parent.type === "function_definition" || parent.type === "lambda") return true;
@@ -447,6 +447,25 @@ function hasPythonFunctionAncestor(node: Node): boolean {
   }
   return false;
 }
+
+/**
+ * Parse one Python file and hand its tree to `read`. Null when the grammar is not
+ * loaded. The tree is freed when `read` returns, so `read` must return plain data
+ * (offsets, names), never a node.
+ */
+export function readPythonTree<T>(content: string, read: (root: Node) => T): T | null {
+  const parser = parserFor("python");
+  if (!parser) return null;
+  const tree = parser.parse(content);
+  if (!tree) return null;
+  try {
+    return read(tree.rootNode);
+  } finally {
+    tree.delete();
+  }
+}
+
+export type { Node as TreeSitterNode };
 
 function pythonQualifiedFunctionName(node: Node): string | undefined {
   const name = functionName(node, "python");
