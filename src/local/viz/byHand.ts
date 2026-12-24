@@ -49,7 +49,8 @@ export interface ReportByHand {
 export function byHandCounts(run: ByHandRun): NonNullable<ReportByHand["run"]> {
   const attempts = run.attempts.filter((a) => !a.deduped);
   const isWritten = (a: ByHandAttempt): boolean => a.test_source === "written";
-  const passed = (a: ByHandAttempt): boolean => a.classification === "proven" || a.classification === "non_killing";
+  // A written test counts only when it passed on the original code; one that failed there (a red baseline) did not.
+  const passed = (a: ByHandAttempt): boolean => a.classification === "proven" || (a.classification === "non_killing" && a.mutant_status !== "unrunnable");
   const written = run.staticOnly ? 0 : attempts.filter((a) => isWritten(a) && passed(a)).length;
   const writtenNotPassing = attempts.filter((a) => isWritten(a) && !passed(a)).length;
   const drafts = Math.max(0, run.drafts) + writtenNotPassing;

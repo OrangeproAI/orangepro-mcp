@@ -266,7 +266,8 @@ describe("proof doctor — non-close diagnosis", () => {
   });
   it("keeps the survived-mutant wording for true survivors only", () => {
     expect(nonKillingNoteFor("associated_survived", "ran")).toBe(NON_KILLING_NOTE);
-    expect(nonKillingNoteFor(undefined)).toBe(NON_KILLING_NOTE);
+    // SC-03: an attempt with no status on record is "no result", never a survivor.
+    expect(nonKillingNoteFor(undefined)).not.toBe(NON_KILLING_NOTE);
     // F4: a survivor recorded before the reach marker shows nothing about the test.
     expect(nonKillingNoteFor("associated_survived")).not.toBe(NON_KILLING_NOTE);
   });

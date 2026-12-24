@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { failedOnOriginal } from "./proofDoctor.js";
 import { MODEL_USE_ENV, MODEL_USE_OFF_LINE, MODEL_USE_QUESTION, MODEL_USE_QUESTION_SCOPE, needsModelUseQuestion, parseModelUseAnswer, rememberModelUse, rememberedModelUse } from "./modelUse.js";
 import { BUILD_HINT } from "./proofReach.js";
 import { modelUsageLine } from "./modelUsage.js";
@@ -525,6 +526,11 @@ async function main(): Promise<number> {
       const survived = res.attempts.filter(isRoastSurvivor);
       const notExercised = res.attempts.filter(isNotExercised);
       const reachUnknown = res.attempts.filter(isReachUnknown);
+      // A test that fails on the original code: nothing was measured, and it is never a survivor.
+      const failedOriginal = res.attempts.filter((a) => a.classification === "non_killing" && failedOnOriginal(a.mutant_status));
+      const otherOutcomes = res.attempts.filter(
+        (a) => a.classification !== "proven" && a.classification !== "needs_setup" && !isRoastSurvivor(a) && !isNotExercised(a) && !isReachUnknown(a) && !failedOriginal.includes(a)
+      );
       const brief = (a: (typeof res.attempts)[number]) => ({
         target_symbol: a.target_symbol,
         test_path: a.test_path,
@@ -540,7 +546,9 @@ async function main(): Promise<number> {
         needs_setup: res.needs_setup,
         survivors: survived.map(brief),
         not_exercised: notExercised.map(brief),
-        reach_unknown: reachUnknown.map(brief)
+        reach_unknown: reachUnknown.map(brief),
+        failed_on_original: failedOriginal.map(brief),
+        other_outcomes: otherOutcomes.map(brief)
       };
       if (json) {
         printJson(payload);
@@ -551,6 +559,9 @@ async function main(): Promise<number> {
         out(`  Survived mutants:     ${payload.survived_mutants}`);
         if (notExercised.length > 0) out(`  Not exercised:        ${notExercised.length}`);
         if (reachUnknown.length > 0) out(`  Reach unknown:        ${reachUnknown.length}`);
+        if (failedOriginal.length > 0) out(`  Fails on original:    ${failedOriginal.length}`);
+        if (res.needs_setup.length > 0) out(`  Could not run:        ${res.needs_setup.length}`);
+        if (otherOutcomes.length > 0) out(`  Other outcomes:       ${otherOutcomes.length} (opro doctor --proof names each)`);
         if (survived.length > 0) {
           out("");
           out(`${survived.length} passing test(s) ran the target and still passed when OrangePro replaced it with a sentinel mutant:`);
@@ -584,6 +595,14 @@ async function main(): Promise<number> {
             out(`  - ${attempt.test_path} on ${attempt.target_symbol}`);
           }
           out("Reach unknown is not a finding about the test.");
+        }
+        if (failedOriginal.length > 0) {
+          out("");
+          out(`${failedOriginal.length} test(s) fail on the original code, so no break was tried and nothing was measured:`);
+          for (const attempt of failedOriginal.slice(0, limit)) {
+            out(`  - ${attempt.test_path} on ${attempt.target_symbol}`);
+          }
+          out("These are not survivors: fix or skip the failing test, then re-run.");
         }
       }
       return 0;
