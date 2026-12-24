@@ -28,3 +28,20 @@ describe("provider settings come only from the environment", () => {
     expect(cfg).toMatchObject({ provider: "anthropic", model: "claude-sonnet-5" });
   });
 });
+
+describe("item 67: the Anthropic address is taken with or without /v1", () => {
+  const key = { ANTHROPIC_API_KEY: "test-key" };
+  it("adds /v1 when the address lacks it, as the Claude app sets it", () => {
+    expect(resolveProviderConfig({ ...key, ANTHROPIC_BASE_URL: "https://api.anthropic.com" })?.baseUrl).toBe("https://api.anthropic.com/v1");
+    expect(resolveProviderConfig({ ...key, ANTHROPIC_BASE_URL: "https://api.anthropic.com/" })?.baseUrl).toBe("https://api.anthropic.com/v1");
+    expect(resolveProviderConfig({ ...key, ANTHROPIC_BASE_URL: "http://127.0.0.1:8787/proxy" })?.baseUrl).toBe("http://127.0.0.1:8787/proxy/v1");
+  });
+  it("keeps an address that already ends in /v1, and the default", () => {
+    expect(resolveProviderConfig({ ...key, ANTHROPIC_BASE_URL: "https://api.anthropic.com/v1" })?.baseUrl).toBe("https://api.anthropic.com/v1");
+    expect(resolveProviderConfig({ ...key, ANTHROPIC_BASE_URL: "https://gw.example/anthropic/v1/" })?.baseUrl).toBe("https://gw.example/anthropic/v1");
+    expect(resolveProviderConfig({ ...key })?.baseUrl).toBe("https://api.anthropic.com/v1");
+  });
+  it("leaves the OpenAI address as it is", () => {
+    expect(resolveProviderConfig({ OPENAI_API_KEY: "k", OPENAI_BASE_URL: "https://api.openai.com/v1" })?.baseUrl).toBe("https://api.openai.com/v1");
+  });
+});

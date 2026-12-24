@@ -15,7 +15,7 @@ const STATEMENT_PATTERNS: Array<{ re: RegExp; spec: number }> = [
 
 export function reexportSpecifiers(text: string): string[] {
   const body = text.replace(BLOCK_COMMENT, "").replace(LINE_COMMENT, "");
-  const statements = body.split(/;|\n/).map((s) => s.trim()).filter(Boolean);
+  const statements = body.replace(/\{[^{}]*\}/g, (b) => b.replace(/\s+/g, " ")).split(/;|\n/).map((s) => s.trim()).filter(Boolean);
   const specs: string[] = [];
   for (const stmt of statements) {
     if (/^(['"])use strict\1$/.test(stmt)) continue;

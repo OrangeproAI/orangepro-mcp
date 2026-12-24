@@ -8,7 +8,8 @@ import { describeTarget, type TargetDescription } from "../contracts/targetRecor
 import { ORANGEPRO_VERSION } from "../version.js";
 import { readJunit, type SystemTest } from "./junit.js";
 import { lockfileProblems, unpinnedBases } from "./lockfiles.js";
-import { entryOffset, markedBytes, MARK_LOADED, MARK_RAN, SYSTEM_MARK_ENV } from "./marker.js";
+import { entryOffset, markedBytes, MARK_LOADED, MARK_RAN, SYSTEM_MARK_ENV, type MarkResult } from "./marker.js";
+import { describePythonSystemTarget, isPythonPath, planPythonEdit, pythonEntry, pythonMarkedBytes } from "./pythonTarget.js";
 import { DEFAULT_STORE_VOLUME, outerReadbackProblems, RUN_FOLDER_MARK, RUN_MOUNT, type ExecResult, type OuterNetwork, type OuterRequest, type SystemHost } from "./outer.js";
 import { crossRepoLinks, type CrossRepoLinks } from "./crossRepoLinks.js";
 import { renderSystemProbe } from "./report.js";
@@ -299,12 +300,16 @@ export function opSystemProbe(root: string, opts: SystemProbeOptions, deps: Syst
     const targetPath = repoCopy(profile.target.repository, opts.file);
     if (!existsSync(targetPath) || !lstatSync(targetPath).isFile()) refuse("invalid_target", `${opts.file} is not a file of the ${profile.target.repository} repository at its commit.`);
     const original = readFileSync(targetPath);
-    const described = describeTarget(original, opts.function);
+    // A Python file is read with the Python grammar; everything after this block is the same for both.
+    const python = isPythonPath(opts.file);
+    const described = python ? describePythonSystemTarget(original, opts.function) : describeTarget(original, opts.function);
     if (!described.ok) refuse("invalid_target", `${opts.function} in ${opts.file}: ${(described as { refused: string }).refused}.`);
     const target: TargetDescription = (described as { ok: true; target: TargetDescription }).target;
     if (!target.body) refuse("invalid_target", `${opts.function} has no block body: a fault and a marker need one.`);
     let planned: ReturnType<typeof planEdit>;
-    if (opts.fault) {
+    if (opts.fault && python) {
+      return refuse("invalid_fault", "the built-in operators are for JavaScript and TypeScript; for a Python file give the exact edit with --fault-edit <file.json>.");
+    } else if (opts.fault) {
       const spec = parseFaultSpec(opts.fault);
       if (!spec) return refuse("invalid_fault", `--fault ${opts.fault} is not <operator>@<byte offset> with one of: ${Object.keys(FAULT_OPERATORS).join(", ")}.`);
       planned = planFault(original, target, opts.file, spec.operator, spec.offset);
@@ -321,16 +326,32 @@ export function opSystemProbe(root: string, opts: SystemProbeOptions, deps: Syst
         if (second >= 0 && second + needle.length <= body.end) return refuse("invalid_fault", `the text ${JSON.stringify(edit.original_text)} is in ${opts.function} more than once; give its byte offset as "start".`);
         start = first;
       }
-      planned = planEdit(original, target, opts.file, { start, end: start + Buffer.byteLength(edit.original_text, "utf8"), original_text: edit.original_text, replacement_text: edit.replacement_text });
+      const exact = { start, end: start + Buffer.byteLength(edit.original_text, "utf8"), original_text: edit.original_text, replacement_text: edit.replacement_text };
+      planned = python ? planPythonEdit(original, target, opts.file, exact) : planEdit(original, target, opts.file, exact);
     }
     if (!planned.ok) return refuse("invalid_fault", `${planned.refused}: ${planned.message}`);
     const plan: FaultPlan = planned.plan;
     if (!plan.parses) refuse("invalid_fault", "the faulted file does not parse: not a valid fault.");
-    const entry = entryOffset(opts.file, original, target);
-    if (entry === null) return refuse("invalid_target", `no place for the run marker was found at the top of ${opts.function}.`);
-    if (plan.site.bytes.start < entry) refuse("invalid_fault", "the fault lies before the function's first statement.");
-    const markedOriginal = markedBytes(opts.file, original, entry);
-    const markedFault = markedBytes(opts.file, plan.mutated, entry);
+    let markedOriginal: MarkResult;
+    let markedFault: MarkResult;
+    if (python) {
+      const entry = pythonEntry(original, target);
+      if (entry === null) return refuse("invalid_target", `no place for the run marker was found at the top of ${opts.function}.`);
+      if (plan.site.bytes.start < entry.offset) refuse("invalid_fault", "the fault lies before the function's first statement.");
+      // The marker goes before the function's first statement. A fault that changes which statement that is
+      // (one that turns it into a documentation string) would make the two marked copies differ in more than the fault.
+      const delta = plan.mutated.length - original.length;
+      const entryWithFault = pythonEntry(plan.mutated, { body: { ...target.body!, bytes: { start: target.body!.bytes.start, end: target.body!.bytes.end + delta } } });
+      if (!entryWithFault || entryWithFault.offset !== entry.offset) return refuse("invalid_fault", "the fault changes what the function's first statement is, so the run marker cannot sit in the same place in both copies.");
+      markedOriginal = pythonMarkedBytes(original, entry);
+      markedFault = pythonMarkedBytes(plan.mutated, entry);
+    } else {
+      const entry = entryOffset(opts.file, original, target);
+      if (entry === null) return refuse("invalid_target", `no place for the run marker was found at the top of ${opts.function}.`);
+      if (plan.site.bytes.start < entry) refuse("invalid_fault", "the fault lies before the function's first statement.");
+      markedOriginal = markedBytes(opts.file, original, entry);
+      markedFault = markedBytes(opts.file, plan.mutated, entry);
+    }
     if (!markedOriginal.ok || !markedFault.ok) return refuse("invalid_target", `the run marker could not be added: ${(markedOriginal.ok ? (markedFault as { reason: string }) : markedOriginal).reason}`);
     const variants = { original: markedOriginal.bytes, fault: markedFault.bytes } as const;
     for (const [variant, bytes] of Object.entries(variants)) writeFileAtomic(join(runDir, "inputs", "target", variant, opts.file), bytes);
@@ -721,7 +742,20 @@ export function opSystemProbe(root: string, opts: SystemProbeOptions, deps: Syst
 
     // 10. The verdict and the record.
     const never: SystemRunObservation = { image_checked: false, healthy_before_tests: false, target_stable: false, tests_ended: false, report_problems: [], tests: [], marker_loaded: false, marker_before_tests: false, marker_ran: false, problems: ["the run did not happen, because an earlier run left the inner daemon unclean."] };
+    // The Python grammar accepts some text the interpreter refuses to compile. A faulted Python file the service
+    // never loaded, when it loaded the original both times, is such a case or looks like one: no claim is made.
+    if (python && runs.fault && !runs.fault.marker_loaded && runs.original_1?.marker_loaded && runs.original_2?.marker_loaded) {
+      runs.fault.problems.push(`the service loaded ${opts.file} on the original and not with the fault: the faulted file may not be valid Python.`);
+    }
     const verdict = classifySystemFault({ original_1: runs.original_1 ?? never, original_2: runs.original_2 ?? never, fault: runs.fault ?? never, function_name: opts.function });
+    // A Python fault the interpreter refuses never runs, and a service that loads the file only when asked shows
+    // no load marker in any run. So for a Python target a catch counts only when the function ran with the fault.
+    if (python && verdict.outcome === "caught" && !(runs.fault?.marker_ran ?? false)) {
+      verdict.reasons.push(`a test fails at its assertion, yet ${opts.function} did not run with the fault: the faulted file may not be valid Python, and the failure cannot be tied to the fault.`);
+      verdict.outcome = "cant_tell";
+      verdict.statement = `Can't tell whether the system tests protect ${opts.function}: ${verdict.reasons[0]}`;
+      verdict.caught_by = [];
+    }
     if (!networkOffThroughout && verdict.outcome !== "cant_tell") {
       verdict.reasons.push("the outer container's network could not be confirmed off at the end of the runs.");
       verdict.outcome = "cant_tell";

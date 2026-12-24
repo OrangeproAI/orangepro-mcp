@@ -2,6 +2,19 @@
 
 Dates below are America/Los_Angeles (Pacific Time), converted from the npm publish timestamp (`npm view <package> time`) or from a cited GitHub release. This file covers `@orangepro/mcp-server` and `@orangepro/orangepro-mcp`. It includes only versions and dates that were verified, and it does not invent release notes. For versions that already have official notes in the repo or on GitHub, those notes are summarized or linked.
 
+## 0.2.66 — 2026-12-23
+
+Official notes: [docs/releases/0.2.66.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.66/docs/releases/0.2.66.md). GitHub release: [v0.2.66](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.66).
+
+From the official 0.2.66 notes:
+
+- Model use is opt-in: a model key found in the environment is used only after the user says yes, once; a model on the same machine needs no question. `ANTHROPIC_BASE_URL` works with or without `/v1`.
+- More tests are linked to what they call: Python tests that send requests through an HTTP test client traced to the repository's own app; TypeScript tests behind ordinary imports (the repository's `tsconfig.json`, extensionless ESM imports, folder imports, imports over several lines); Playwright tests that get page objects from fixtures, and inherited methods.
+- A function that only linked tests call keeps its full score instead of being cut as dead code; a run from a separate workspace applies the workspace's ignore file.
+- Python classes that only declare data are not counted as behaviors.
+- `opro doctor` and `opro roast` never call a test that fails on the original code a survivor.
+- The first run after upgrading is a full run: analyzer v23, ORS v4.
+
 ## 0.2.65 — 2026-12-11
 
 Official notes: [docs/releases/0.2.65.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.65/docs/releases/0.2.65.md). GitHub release: [v0.2.65](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.65).

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { preloadTreeSitter } from "../../src/local/analyze/treeSitter/engine.js";
 import { verifyRunFolder } from "../../src/local/contracts/io.js";
 import { opSystemProbe, overrideFor, parseComposePs, startedServices, systemReady, SystemProbeRefusal, type SystemProbeOptions } from "../../src/local/system/systemProbe.js";
 import { readSystemProfile } from "../../src/local/contracts/systemProfile.js";
@@ -336,5 +337,97 @@ describe("system-probe: small parts", () => {
     expect(readFileSync(join(result.run_dir, "inputs", "repos", "svc-pay", "charge.js"), "utf8")).toContain("module.exports.charge");
     expect(readFileSync(join(result.run_dir, "inputs", "target", "fault", "charge.js"), "utf8")).toContain("if (valid)");
     expect(readFileSync(join(result.run_dir, "inputs", "target", "original", "charge.js"), "utf8")).toContain(SYSTEM_MARK_ENV);
+  });
+});
+
+describe("system-probe: a Python target", () => {
+  const SERVER_PY = `"""Recommends items."""
+import os
+
+
+def use_cache(flag_name):
+    client = os.environ
+    return client.get(flag_name, "") == "on"
+
+
+if __name__ == "__main__":
+    print(use_cache("itemCache"))
+`;
+  const EDIT = { original_text: 'return client.get(flag_name, "") == "on"', replacement_text: 'return not client.get(flag_name, "") == "on"' };
+  const py = (over: Partial<SystemProbeOptions> = {}) => ({ file: "server.py", function: "use_cache", fault_edit: EDIT, expected_behavior: "The cache is used only when its flag is on.", ...over });
+
+  beforeAll(async () => {
+    await preloadTreeSitter(["python"]);
+  });
+
+  it("ran but missed: the Python function ran with the fault and every test still passed; the run holds marked Python files", () => {
+    const standIn = makeStandIn({ "server.py": SERVER_PY });
+    const result = probe(standIn, makeWorld(standIn), py()).run();
+    expect(result.verdict.outcome).toBe("ran_but_missed");
+    expect(result.verdict.reach).toBe("ran");
+    const original = readFileSync(join(result.run_dir, "inputs", "target", "original", "server.py"), "utf8");
+    const fault = readFileSync(join(result.run_dir, "inputs", "target", "fault", "server.py"), "utf8");
+    expect(original).toContain('"/loaded", o.O_WRONLY | o.O_CREAT');
+    expect(original).toContain('        (lambda o: o.environ.get("OPRO_SYSTEM_MARK") and o.close(o.open(o.environ["OPRO_SYSTEM_MARK"] + "/ran"');
+    expect(original).not.toContain("return not client");
+    expect(fault).toContain("    return not client.get(flag_name");
+    expect(readFileSync(join(result.run_dir, "diagnostic-fault.patch"), "utf8")).toContain('+    return not client.get(flag_name, "") == "on"');
+  });
+
+  it("caught: a test fails at its assertion on the Python fault", () => {
+    const standIn = makeStandIn({ "server.py": SERVER_PY });
+    const world = makeWorld(standIn, { testRun: ({ faulted }) => ({ documents: [faulted ? failing("AssertionError", "expected 3 to equal 4") : junit([{ suite: "checkout", name: "places an order" }])], functionRuns: true }) });
+    expect(probe(standIn, world, py()).run().verdict.outcome).toBe("caught");
+  });
+
+  it("refuses a built-in operator on a Python file, and says what to give", () => {
+    const standIn = makeStandIn({ "server.py": SERVER_PY });
+    const e = refusal(() => probe(standIn, makeWorld(standIn), py({ fault: "negation_removal@10", fault_edit: undefined })).run());
+    expect(e.code).toBe("invalid_fault");
+    expect(e.message).toContain("--fault-edit");
+  });
+
+  it("refuses a function that is not in the file, and an edit that does not parse", () => {
+    const standIn = makeStandIn({ "server.py": SERVER_PY });
+    expect(refusal(() => probe(standIn, makeWorld(standIn), py({ function: "missing" })).run()).code).toBe("invalid_target");
+    expect(refusal(() => probe(standIn, makeWorld(standIn), py({ fault_edit: { original_text: '== "on"', replacement_text: '== "on' } })).run()).code).toBe("invalid_fault");
+  });
+
+  it("can't tell, never caught: the service loaded the original and not the faulted Python file", () => {
+    const standIn = makeStandIn({ "server.py": SERVER_PY });
+    const world = makeWorld(standIn, {
+      markerWorksIn: (run) => run !== "fault",
+      testRun: ({ faulted }) => ({ documents: [faulted ? failing("AssertionError", "expected 500 to equal 200") : junit([{ suite: "checkout", name: "places an order" }])], functionRuns: true })
+    });
+    const result = probe(standIn, world, py()).run();
+    expect(result.verdict.outcome).toBe("cant_tell");
+    expect(result.verdict.reasons.join(" ")).toContain("may not be valid Python");
+  });
+
+  it("the same marker loss on a JavaScript target is judged as before", () => {
+    const standIn = makeStandIn();
+    const world = makeWorld(standIn, {
+      markerWorksIn: (run) => run !== "fault",
+      testRun: ({ faulted }) => ({ documents: [faulted ? failing("AssertionError", "expected 500 to equal 200") : junit([{ suite: "checkout", name: "places an order" }])], functionRuns: true })
+    });
+    expect(probe(standIn, world).run().verdict.outcome).toBe("caught");
+  });
+
+  it("can't tell, never caught: a test fails on the Python fault, the file is loaded only on demand, and the function did not run with the fault", () => {
+    const standIn = makeStandIn({ "server.py": SERVER_PY });
+    const world = makeWorld(standIn, {
+      markerWorksIn: () => false,
+      testRun: ({ faulted }) => ({ documents: [faulted ? failing("AssertionError", "expected 500 to equal 200") : junit([{ suite: "checkout", name: "places an order" }])], functionRuns: !faulted })
+    });
+    const result = probe(standIn, world, py()).run();
+    expect(result.verdict.outcome).toBe("cant_tell");
+    expect(result.verdict.caught_by).toEqual([]);
+    expect(result.verdict.reasons.join(" ")).toContain("did not run with the fault");
+  });
+
+  it("refuses a Python fault that turns the function's first statement into a documentation string", () => {
+    const standIn = makeStandIn({ "server.py": SERVER_PY });
+    const e = refusal(() => probe(standIn, makeWorld(standIn), py({ fault_edit: { original_text: "client = os.environ", replacement_text: '"now a doc"' } })).run());
+    expect(e.code).toBe("invalid_fault");
   });
 });

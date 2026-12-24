@@ -1,6 +1,6 @@
 import { loadRiskConfig } from "./score/riskConfig.js";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -45,7 +45,8 @@ import {
   workspaceInitialized,
   workspacePaths
 } from "./workspace.js";
-import { resolveProviderConfig, ProviderOverride, ProviderName } from "./localConfig.js";
+import { ProviderOverride, ProviderName } from "./localConfig.js";
+import { allowedProviderConfig, MODEL_USE_OFF_LINE } from "./modelUse.js";
 import { behaviorNodes, denominatorComposition } from "./graph/factories.js";
 import { summarizeTestEvidence, GeneratedTestEvidence, EvidenceSummary } from "./graph/citations.js";
 import { analyzeRepo } from "./analyze/analyzer.js";
@@ -1347,9 +1348,28 @@ function fileReaderFor(root: string) {
   };
 }
 
+/**
+ * The workspace's own `.orangeproignore`, when OrangePro runs from a workspace other than the scanned
+ * folder (J4 item 15, owner yes 11 Dec 2026). Workspace init writes its default rules there; without
+ * this they were written but never applied to the scan. Empty when the two are the same folder.
+ */
+function workspaceIgnoreFiles(workspaceRoot: string, scanRoot: string): string[] {
+  let workspace: string;
+  let scanned: string;
+  try {
+    workspace = realpathSync(workspaceRoot);
+    scanned = realpathSync(scanRoot);
+  } catch {
+    return [];
+  }
+  if (workspace === scanned) return [];
+  const file = join(workspace, ".orangeproignore");
+  return existsSync(file) ? [file] : [];
+}
+
 /** Lightweight content-hash scan (no node building) for freshness checks. */
-function scanFileEntries(root: string): Record<string, ManifestFileEntry> {
-  const ignore = loadIgnore(root);
+function scanFileEntries(root: string, extraIgnoreFiles: string[] = []): Record<string, ManifestFileEntry> {
+  const ignore = loadIgnore(root, extraIgnoreFiles);
   const files = walkFiles(root, ignore);
   const entries: Record<string, ManifestFileEntry> = {};
   for (const f of files) {
@@ -1383,7 +1403,7 @@ function pruneDanglingEdges<E extends { from_external_id: string; to_external_id
 }
 
 /** Discover optional enricher inputs (templates/docs) without LLM. */
-function collectEnricherFragments(root: string, extraPaths: string[], includeMarkdown: boolean) {
+function collectEnricherFragments(root: string, extraPaths: string[], includeMarkdown: boolean, extraIgnoreFiles: string[] = []) {
   const fragments: ReturnType<typeof enrichFromContent>[] = [];
   const reader = fileReaderFor(root);
   const seen = new Set<string>();
@@ -1399,7 +1419,7 @@ function collectEnricherFragments(root: string, extraPaths: string[], includeMar
 
   for (const p of extraPaths) tryFile(p);
 
-  const ignore = loadIgnore(root);
+  const ignore = loadIgnore(root, extraIgnoreFiles);
   for (const f of walkFiles(root, ignore)) {
     const lower = f.relPath.toLowerCase();
     if (lower.endsWith(".csv")) tryFile(f.relPath);
@@ -1606,7 +1626,9 @@ export function opAnalyze(root: string, opts: AnalyzeOptions = {}, deps: Operati
   }
   const parseCache = loadParseCache(paths.graphPath);
   const resolverCache = loadResolverCache(paths.graphPath);
+  const extraIgnoreFiles = workspaceIgnoreFiles(root, scanRoot);
   const analyzeFragment = analyzeRepo(scanRoot, {
+    extraIgnoreFiles,
     readContent: true,
     maxInferredFlows: maxFlowsFromEnv(deps.env),
     maxFiles: maxFilesFromEnv(deps.env),
@@ -1628,7 +1650,7 @@ export function opAnalyze(root: string, opts: AnalyzeOptions = {}, deps: Operati
     /* ignore */
   }
   const extraPaths = (opts.paths ?? []).filter((p) => existsSync(resolve(scanRoot, p)) && /\.(csv|md|mdx|markdown|txt)$/i.test(p));
-  const enrichFragments = collectEnricherFragments(scanRoot, extraPaths, opts.includeMarkdown ?? true);
+  const enrichFragments = collectEnricherFragments(scanRoot, extraPaths, opts.includeMarkdown ?? true, extraIgnoreFiles);
 
   const builtGraph = buildGraphFromFragments(root, scanRoot, analyzeFragment, enrichFragments, now);
   // Applied AI candidate flows must SURVIVE re-analysis, but the stored lane is
@@ -1696,10 +1718,12 @@ export function getModelDefault(root: string): { provider: ProviderName; model: 
   return loadConfig(workspacePaths(root)).model_default ?? null;
 }
 
+/** A provider saved in the workspace by `opro setup` names which model; it is never a yes to using one. */
 function startProviderOverride(root: string, opts: ProviderOverride): ProviderOverride {
-  if (opts.provider || opts.model) return { provider: opts.provider, model: opts.model };
+  const modelUse = opts.modelUse ? { modelUse: opts.modelUse } : {};
+  if (opts.provider || opts.model) return { provider: opts.provider, model: opts.model, ...modelUse };
   const saved = getModelDefault(root);
-  return saved ? { provider: saved.provider, model: saved.model } : {};
+  return saved ? { provider: saved.provider, model: saved.model, ...modelUse } : modelUse;
 }
 
 /**
@@ -1833,7 +1857,7 @@ export function opStatus(root: string, deps: OperationDeps = defaultDeps()): Sta
   }
 
   const graph = loadGraph(paths.graphPath);
-  const current = scanFileEntries(graph.workspace.root);
+  const current = scanFileEntries(graph.workspace.root, workspaceIgnoreFiles(root, graph.workspace.root));
   const fresh = computeFreshness(graph, current);
   const score = scoreGraph(graph);
 
@@ -2865,10 +2889,10 @@ async function opAiLinksRun(
   }
 
   const providerEnv = deps.env ?? process.env;
-  const cfg = opts.provider === "deterministic" ? null : resolveProviderConfig(providerEnv, opts);
-  const provider = deps.aiProvider ?? (cfg ? buildProvider(cfg) : null);
+  const allowed = opts.provider === "deterministic" ? { config: null, blocked: false } : allowedProviderConfig(providerEnv, opts);
+  const provider = deps.aiProvider ?? (allowed.config ? buildProvider(allowed.config) : null);
   if (!provider) {
-    throw new Error("No model provider configured. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL before running ai-links.");
+    throw new Error(allowed.blocked ? MODEL_USE_OFF_LINE : "No model provider configured. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL before running ai-links.");
   }
   return generateAiLinks(
     root,
@@ -2924,10 +2948,10 @@ async function opAiFlowsRun(
   }
 
   const providerEnv = deps.env ?? process.env;
-  const cfg = opts.provider === "deterministic" ? null : resolveProviderConfig(providerEnv, opts);
-  const provider = deps.aiProvider ?? (cfg ? buildProvider(cfg) : null);
+  const allowed = opts.provider === "deterministic" ? { config: null, blocked: false } : allowedProviderConfig(providerEnv, opts);
+  const provider = deps.aiProvider ?? (allowed.config ? buildProvider(allowed.config) : null);
   if (!provider) {
-    throw new Error("No model provider configured. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL before running ai-flows.");
+    throw new Error(allowed.blocked ? MODEL_USE_OFF_LINE : "No model provider configured. Set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL before running ai-flows.");
   }
   return generateAiFlows(root, graph, provider, deps.clock);
 }
@@ -3062,17 +3086,19 @@ async function opStartRun(
   for (const w of loadedRiskConfig.warnings) warnings.push(w);
   const staticSnapshot = writeStartStaticSnapshot(root, opts.baseRef, warnings);
 
-  const aiProviderConfigured = deps.aiProvider !== undefined || resolveProviderConfig(providerEnv, providerOpts) !== null;
+  const aiAllowed = allowedProviderConfig(providerEnv, providerOpts);
+  const aiProviderConfigured = deps.aiProvider !== undefined || aiAllowed.config !== null;
+  const aiOffReason = (fallback: string): string => (aiAllowed.blocked ? MODEL_USE_OFF_LINE : fallback);
   const resolvedGenerationProvider = deps.aiProvider ?? resolveGenerationProvider(providerEnv, providerOpts);
   const generationProviderConfigured = resolvedGenerationProvider !== null;
   const deterministicGeneration = resolvedGenerationProvider?.providerName === "deterministic";
   let aiLinks: StartAiResult = { status: "skipped", reason: "AI candidate links disabled for this run." };
   if (opts.ai !== false) {
     if (!aiProviderConfigured) {
-      reportProgress("ai: skipped — no local provider key/base URL found", { current: 5, total: 8 });
+      reportProgress(aiAllowed.blocked ? "ai: skipped — model use is off" : "ai: skipped — no local provider key/base URL found", { current: 5, total: 8 });
       aiLinks = {
         status: "skipped",
-        reason: "No model provider configured; set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL to auto-apply weak AI grounding."
+        reason: aiOffReason("No model provider configured; set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL to auto-apply weak AI grounding.")
       };
     } else {
       try {
@@ -3095,7 +3121,7 @@ async function opStartRun(
     if (!aiProviderConfigured) {
       aiFlows = {
         status: "skipped",
-        reason: "No model provider configured; set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL to auto-apply AI candidate flows."
+        reason: aiOffReason("No model provider configured; set OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_BASE_URL to auto-apply AI candidate flows.")
       };
     } else {
       try {
@@ -3144,6 +3170,7 @@ async function opStartRun(
         noAuto: opts.noAuto,
         provider: providerOpts.provider,
         model: providerOpts.model,
+        modelUse: providerOpts.modelUse,
         prompt_version: opts.promptVersion,
         changedFiles,
         // --no-ai means no model calls anywhere in the run. The generation lane is gated
@@ -3203,9 +3230,9 @@ async function opStartRun(
     generationResult = {
       ...generationResult,
       status: "no_provider",
-      reason: NO_PROVIDER_MESSAGE
+      reason: noProviderMessage(providerEnv, providerOpts)
     };
-    warnings.push(`generate: ${NO_PROVIDER_MESSAGE}`);
+    warnings.push(`generate: ${noProviderMessage(providerEnv, providerOpts)}`);
   } else if (!opts.noAuto && generationProviderConfigured && opts.ai !== false && generationLimit > 0) {
     try {
       const graphForGeneration = loadGraph(workspacePaths(root).graphPath);
@@ -3565,7 +3592,7 @@ function startRunKeyInput(root: string, scanRoot: string, opts: StartOptions, pr
   };
   const providerConfigured =
     deps.aiProvider !== undefined ||
-    resolveProviderConfig(providerEnv, providerOpts) !== null ||
+    allowedProviderConfig(providerEnv, providerOpts).config !== null ||
     /^(1|true|yes)$/i.test(String(providerEnv.ORANGEPRO_ALLOW_DETERMINISTIC ?? ""));
   return {
     root,
@@ -3670,6 +3697,10 @@ function saveStartForReuse(root: string, input: RunKeyInput, result: StartResult
 
 const NO_PROVIDER_MESSAGE =
   'No model provider configured. Set OPENAI_API_KEY (or OLLAMA_BASE_URL / ANTHROPIC_API_KEY) in your shell environment, or in the env block of your MCP client\'s config, to generate with your own model (OrangePro reads no .env file), or pass provider="deterministic" (or set ORANGEPRO_ALLOW_DETERMINISTIC=1) to use the offline deterministic stand-in. No tests were generated.';
+/** No provider configured, or one configured and model use off: say which. */
+function noProviderMessage(env: NodeJS.ProcessEnv, opts: ProviderOverride): string {
+  return allowedProviderConfig(env, opts).blocked ? MODEL_USE_OFF_LINE : NO_PROVIDER_MESSAGE;
+}
 const START_RTM_LIMIT = 500;
 const START_GENERATE_RISK_LIMIT = 20;
 
@@ -3687,7 +3718,7 @@ const EMPTY_EVIDENCE_SUMMARY: EvidenceSummary = {
  */
 function resolveGenerationProvider(env: NodeJS.ProcessEnv, opts: ProviderOverride): ModelProvider | null {
   if (opts.provider === "deterministic") return new DeterministicProvider();
-  const cfg = resolveProviderConfig(env, { provider: opts.provider, model: opts.model });
+  const cfg = allowedProviderConfig(env, { provider: opts.provider, model: opts.model, modelUse: opts.modelUse }).config;
   if (cfg) return buildProvider(cfg);
   if (/^(1|true|yes)$/i.test(String(env.ORANGEPRO_ALLOW_DETERMINISTIC ?? ""))) return new DeterministicProvider();
   return null;
@@ -3724,7 +3755,7 @@ async function opGenerateRun(
       evidence: [],
       evidence_summary: EMPTY_EVIDENCE_SUMMARY,
       missing_evidence: [],
-      warnings: [NO_PROVIDER_MESSAGE],
+      warnings: [noProviderMessage(providerEnv, opts)],
       wrote_repo_files: false
     };
   }
@@ -3837,7 +3868,7 @@ async function opCompareRun(
       grounded: emptyArm(),
       scores: { baseline: ZERO, grounded: ZERO },
       matrix: { baseline: ZERO_METRICS, grounded: ZERO_METRICS },
-      warnings: [NO_PROVIDER_MESSAGE],
+      warnings: [noProviderMessage(deps.env ?? process.env, opts)],
       wrote_repo_files: false
     };
   }
@@ -4289,7 +4320,8 @@ export function opUpdate(
 
   const old = loadGraph(paths.graphPath);
   const scanRoot = old.workspace.root;
-  const current = scanFileEntries(scanRoot);
+  const extraIgnoreFiles = workspaceIgnoreFiles(root, scanRoot);
+  const current = scanFileEntries(scanRoot, extraIgnoreFiles);
   const fresh = computeFreshness(old, current);
 
   if (opts.force_full_rebuild) {
@@ -4308,7 +4340,8 @@ export function opUpdate(
     deps.clock(),
     maxFlowsFromEnv(deps.env),
     maxFilesFromEnv(deps.env),
-    maxSymbolsFromEnv(deps.env)
+    maxSymbolsFromEnv(deps.env),
+    extraIgnoreFiles
   );
   saveGraph(paths.graphPath, next.graph);
   return {
@@ -4327,14 +4360,15 @@ function incrementalMerge(
   now: string,
   maxInferredFlows?: number,
   maxFiles?: number,
-  maxSymbols?: number
+  maxSymbols?: number,
+  extraIgnoreFiles: string[] = []
 ): { graph: LocalGraph; updated_entities: number; stale_generated_tests: number; warnings: string[] } {
   const changed = new Set(changedFiles);
   // maxSymbols MUST match the analyze run: a lower cap here would drop live
   // exports beyond it from the fresh scan and mark them stale, silently
   // shrinking the denominator on every `opro update`.
-  const freshFragment = analyzeRepo(root, { readContent: true, maxInferredFlows, maxFiles, maxSymbols });
-  const enrichFragments = collectEnricherFragments(root, [], true);
+  const freshFragment = analyzeRepo(root, { readContent: true, maxInferredFlows, maxFiles, maxSymbols, extraIgnoreFiles });
+  const enrichFragments = collectEnricherFragments(root, [], true, extraIgnoreFiles);
   const repoScopeId = freshFragment.sources[0]?.source_scope_id;
 
   // Preserve enricher/manual nodes (non-analyzer); fully refresh analyzer nodes from fresh scan.

@@ -375,7 +375,7 @@ export function buildReportModel(input: ReportModelInput): ReportModel {
       testFiles: data.scan.tests.total,
       testFilesLinked: links.linked,
       testFilesUnlinked: links.unlinked,
-      testFilesHttp: graph.nodes.filter((node) => node.kind === "TestCase" && node.stale !== true && (node.properties as { sends_http?: unknown }).sends_http === true).length,
+      testFilesHttp: httpTestFilesNotTraced(graph),
       evidence,
       withEvidence,
       deletePaths: build.deleteTotal + build.provenDeleteGaps.length,
@@ -547,6 +547,19 @@ export function isReportModel(value: unknown): value is ReportModel {
 }
 
 /** Run details: what static route linking (J4) did. Counts only; a route link is Linked evidence, never proof. */
+/**
+ * Item 46 with route links: test files that send HTTP requests and got no route link. A file whose
+ * requests were traced to a route is no longer part of "the map doesn't trace those calls".
+ */
+function httpTestFilesNotTraced(graph: LocalGraph): number {
+  const routeLinked = new Set(
+    (graph.edges ?? []).filter((e) => e.relationship_type === "COVERS" && (e.properties as { route_link?: unknown } | undefined)?.route_link !== undefined).map((e) => e.from_external_id)
+  );
+  return graph.nodes.filter(
+    (node) => node.kind === "TestCase" && node.stale !== true && (node.properties as { sends_http?: unknown }).sends_http === true && !routeLinked.has(node.external_id)
+  ).length;
+}
+
 function routeLinksText(r: NonNullable<NonNullable<LocalGraph["analysis"]>["route_links"]>): string {
   const parts = [
     `${n(r.linked_requests)} of ${n(r.requests)} test requests to an app's routes linked a test to ${n(r.links)} ${r.links === 1 ? "function" : "functions"}`

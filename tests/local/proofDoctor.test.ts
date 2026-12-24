@@ -233,18 +233,33 @@ describe("buildProofDoctor", () => {
         target_symbol: "sym:src/mode.ts#mode",
         test_path: "tests/mode.test.ts",
         classification: "non_killing",
+        // A survivor: the mutant passed and the run marker shows the test ran the function.
+        mutant_status: "associated_survived",
+        reach: "ran",
         reason: "Mutant survived; the test does not assert on the target's real behavior.",
         language: "typescript"
       }
     ]);
     const res = buildProofDoctor(graph, fakeRtm(), attempts);
     expect(res.non_killing).toHaveLength(1);
+    expect(res.non_killing[0].label).toBe("mutant survived");
     expect(res.non_killing[0].note).toBe(NON_KILLING_NOTE);
     expect(res.non_killing[0].note).toContain("possibly an equivalent mutation");
     expect(res.non_killing[0].note.toLowerCase()).not.toContain("bad test");
     // A survivor never inflates proven: the count comes verbatim from RTM.
     expect(res.proven).toBe(0);
     expect(res.status).toBe("blocked");
+  });
+
+  it("SC-03: an attempt with no status on record, or a test that fails on the original code, is never called a survivor", () => {
+    const graph = fakeGraph();
+    const attempts = attemptsFile(graph, [
+      { target_symbol: "sym:src/mode.ts#mode", test_path: "tests/mode.test.ts", classification: "non_killing", language: "typescript" },
+      { target_symbol: "sym:src/mode.ts#mode", test_path: "tests/other.test.ts", classification: "non_killing", mutant_status: "unrunnable", category: "logic_failure", language: "typescript" }
+    ]);
+    const res = buildProofDoctor(graph, fakeRtm(), attempts);
+    expect(res.non_killing.map((n) => n.label)).toEqual(["no result", "fails on the original code"]);
+    expect(res.non_killing.map((n) => n.note).join(" ")).not.toContain(NON_KILLING_NOTE);
   });
 
   it("fails closed on stale attempt data: reasons are not presented as current", () => {

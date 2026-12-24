@@ -73,13 +73,16 @@ const DEFAULT_IGNORE_MATCHERS: RegExp[] = [/(^|\/)[^/]*evidence-pack\.(json|md)$
 export const DEFAULT_MAX_FILES = 100_000;
 const DEFAULT_MAX_FILE_BYTES = 1_000_000;
 
-/** Load ignore rules from defaults plus `.gitignore` and `.orangeproignore`. */
-export function loadIgnore(root: string): IgnoreRules {
+/**
+ * Load ignore rules from defaults plus `.gitignore` and `.orangeproignore`, and from any further
+ * `.orangeproignore`-format files given by absolute path: the workspace's own file, when OrangePro
+ * runs from a workspace other than the scanned folder. Their patterns are read relative to `root`.
+ */
+export function loadIgnore(root: string, extraIgnoreFiles: string[] = []): IgnoreRules {
   const names = new Set(DEFAULT_IGNORE_NAMES);
   const matchers: RegExp[] = [...DEFAULT_IGNORE_MATCHERS];
 
-  for (const file of [".gitignore", ".orangeproignore"]) {
-    const abs = join(root, file);
+  for (const abs of [join(root, ".gitignore"), join(root, ".orangeproignore"), ...extraIgnoreFiles]) {
     if (!existsSync(abs)) continue;
     let lines: string[];
     try {

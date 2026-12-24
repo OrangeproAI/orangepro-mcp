@@ -190,23 +190,38 @@ export const REACH_UNKNOWN_NOTE =
   "Reach unknown: the test passed on the mutated copy, but whether it runs the function could not be checked. " +
   "Not proven, and not a finding about the test. Re-run the proof to record it.";
 
+/** The test failed on the original code: no broken copy was judged, so it says nothing about the test's assertions. */
+export const FAILED_ON_ORIGINAL_NOTE =
+  "Fails on the original code: the test did not pass before anything was changed, so no break was tried and nothing was measured. " +
+  "Fix or skip the failing test, then re-run. This is not a finding about the test's assertions.";
+
+/** An outcome with no status on record: nothing can be said about it, and it is never called a survivor. */
+export const NO_RESULT_NOTE = "No result on record for this attempt: re-run the proof to get one. Not proven, and not a finding about the test.";
+
+/** A red baseline is recorded as `unrunnable`: the test never passed on the original. */
+export function failedOnOriginal(mutantStatus?: string): boolean {
+  return mutantStatus === "unrunnable";
+}
+
 export function nonKillingNoteFor(mutantStatus?: string, reach?: string): string {
   if (mutantStatus === "mutant_timed_out") return MUTANT_TIMEOUT_NOTE;
   if (mutantStatus === "associated_non_assertion_failure") return NON_ASSERTION_NOTE;
+  if (failedOnOriginal(mutantStatus)) return FAILED_ON_ORIGINAL_NOTE;
   const kind = survivorKind(mutantStatus, reach);
   if (kind === "never_ran") return NOT_EXERCISED_NOTE;
   if (kind === "cant_tell") return REACH_UNKNOWN_NOTE;
-  return NON_KILLING_NOTE;
+  return kind === "ran_but_missed" ? NON_KILLING_NOTE : NO_RESULT_NOTE;
 }
 
 /** The heading `opro doctor --proof` prints over one not-closed attempt. */
 export function nonKillingLabelFor(mutantStatus?: string, reach?: string): string {
   if (mutantStatus === "mutant_timed_out") return "ran past the time limit";
   if (mutantStatus === "associated_non_assertion_failure") return "mutant failed (non-assertion)";
+  if (failedOnOriginal(mutantStatus)) return "fails on the original code";
   const kind = survivorKind(mutantStatus, reach);
   if (kind === "never_ran") return "not exercised";
   if (kind === "cant_tell") return "reach unknown";
-  return "mutant survived";
+  return kind === "ran_but_missed" ? "mutant survived" : "no result";
 }
 
 export interface ProofDoctorBlocker {

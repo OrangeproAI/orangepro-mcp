@@ -20,7 +20,7 @@ import { generateTests, readDeclaredDeps, unresolvedLocalImports } from "./gener
 import { GENERATED_DIR, runHintsFor } from "./generate/runHints.js";
 import { rankRiskGaps } from "./score/risk.js";
 import { globToRegExp, loadRiskConfig } from "./score/riskConfig.js";
-import { resolveProviderConfig } from "./localConfig.js";
+import { allowedProviderConfig, MODEL_USE_OFF_LINE } from "./modelUse.js";
 import { buildProvider, DeterministicProvider } from "./generate/providers.js";
 import { resolveContained } from "./reprove/paths.js";
 import { mutationRouteFor } from "./contracts/targetRecord.js";
@@ -613,6 +613,8 @@ export interface AutoProveOptions {
   /** Provider override (from --provider/--model), forwarded to the generator's key resolution. */
   provider?: string;
   model?: string;
+  /** This command's or tool call's own answer to "may a model be used?" (modelUse.ts). */
+  modelUse?: "allow" | "deny";
   /**
    * PR mode: restrict candidates to CodeSymbols in these changed files. When present
    * and non-empty, auto-prove scopes to the diff (changed_impact), not the whole repo.
@@ -1525,14 +1527,21 @@ export async function autoProve(root: string, opts: AutoProveOptions, deps: Auto
   // valid offline provider; otherwise a real provider key/config is required.
   const deterministic = opts.provider === "deterministic"
     || /^(1|true|yes)$/i.test(String(deps.env.ORANGEPRO_ALLOW_DETERMINISTIC ?? ""));
-  const providerConfig = deterministic ? null : resolveProviderConfig(deps.env, { provider: opts.provider, model: opts.model });
+  const allowed = deterministic ? { config: null, blocked: false } : allowedProviderConfig(deps.env, { provider: opts.provider, model: opts.model, modelUse: opts.modelUse });
+  const providerConfig = allowed.config;
   if (!providerConfig && !deterministic) {
     const status: AutoProveResult["status"] = ex.proven > 0 ? "proven-run" : ex.attempted > 0 ? "ran-no-proof" : "skipped-no-key";
     return {
       ran: ex.attempted > 0,
       status,
       // "Skipped" only when nothing ran; when the existing tests were tried, only drafting was skipped.
-      reason: ex.attempted > 0 ? noKeyDraftingMessage(ex.attempted, ex.proven) : NO_KEY_MESSAGE,
+      reason: allowed.blocked
+        ? ex.attempted > 0
+          ? `Proof ran on the repository's own tests (${ex.attempted} attempted, ${ex.proven} proven); drafting new tests was skipped. ${MODEL_USE_OFF_LINE}`
+          : MODEL_USE_OFF_LINE
+        : ex.attempted > 0
+          ? noKeyDraftingMessage(ex.attempted, ex.proven)
+          : NO_KEY_MESSAGE,
       attempted: ex.attempted,
       proven: ex.proven,
       needs_setup: ex.needsSetup,

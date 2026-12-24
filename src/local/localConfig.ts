@@ -49,6 +49,8 @@ export interface ProviderConfig {
 export interface ProviderOverride {
   provider?: string;
   model?: string;
+  /** This command's or tool call's own answer to "may a model be used?" (modelUse.ts). */
+  modelUse?: "allow" | "deny";
 }
 
 /**
@@ -56,6 +58,16 @@ export interface ProviderOverride {
  * Returns null when no usable provider credentials are present, so callers can
  * fall back to a deterministic provider (offline/demo) or surface guidance.
  */
+/**
+ * The Anthropic address the kit calls `<base>/messages` on. `ANTHROPIC_BASE_URL` is commonly set without the
+ * API version (`https://api.anthropic.com`, as Anthropic's own SDKs and the Claude app take it), and sometimes
+ * with it (`…/v1`). Both mean the same server: `/v1` is added when the address does not already end in it.
+ */
+export function anthropicBaseUrl(raw: string | undefined): string {
+  const base = (raw || "https://api.anthropic.com/v1").trim().replace(/\/+$/, "");
+  return /\/v1$/i.test(base) ? base : `${base}/v1`;
+}
+
 export function resolveProviderConfig(
   env: NodeJS.ProcessEnv = process.env,
   override: ProviderOverride = {}
@@ -77,7 +89,7 @@ export function resolveProviderConfig(
     return {
       provider: "anthropic",
       model: override.model || env.ANTHROPIC_MODEL || "claude-sonnet-5",
-      baseUrl: (env.ANTHROPIC_BASE_URL || "https://api.anthropic.com/v1").replace(/\/+$/, ""),
+      baseUrl: anthropicBaseUrl(env.ANTHROPIC_BASE_URL),
       apiKey: env.ANTHROPIC_API_KEY
     };
   };

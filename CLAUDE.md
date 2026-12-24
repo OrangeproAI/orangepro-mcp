@@ -36,7 +36,7 @@ Local proof kit: `npm run local -- analyze .` (dev), `node scripts/smoke-local.m
 
 ## Environment
 
-Local proof kit is BYOK, and a key is only needed for LLM test generation — analysis and dynamic proof run keyless. Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_BASE_URL` (optional `ORANGEPRO_PROVIDER`, `*_MODEL`, `*_BASE_URL`), read only from the process environment: the shell, or the `env` block of an MCP client's config. No `.env` file is read, so a scanned repository cannot choose where a key is sent. See [docs/local-proof-kit.md](docs/local-proof-kit.md).
+Local proof kit is BYOK, and a key is only needed for LLM test generation — analysis and dynamic proof run keyless. Set `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_BASE_URL` (optional `ORANGEPRO_PROVIDER`, `*_MODEL`, `*_BASE_URL`), read only from the process environment: the shell, or the `env` block of an MCP client's config. No `.env` file is read, so a scanned repository cannot choose where a key is sent. Model use is opt-in: a key is used only after the user's yes (asked once in a terminal and kept in `~/.orangepro/config.json`, or `--use-model`, `--provider`/`--model` on the command, `ORANGEPRO_MODEL_USE=allow`, MCP `use_model: true`); a model on a loopback address needs no yes (`src/local/modelUse.ts`). See [docs/local-proof-kit.md](docs/local-proof-kit.md).
 
 ## Architecture
 

@@ -9,6 +9,7 @@ import { newRunId, recordBytes, sha256Hex, writeFileAtomic, writeRunManifest } f
 import { ProbeFaultRefusal, type ProbeFaultDeps } from "./faultProbe.js";
 import { buildProvider, type FetchLike } from "./generate/providers.js";
 import { resolveProviderConfig, type ProviderName } from "./localConfig.js";
+import { decideModelUse, MODEL_USE_OFF_LINE } from "./modelUse.js";
 import { ProofRefusalError } from "./operations.js";
 import { toWorkspaceRel } from "./reprove/paths.js";
 import type { ModelProvider } from "./types.js";
@@ -33,7 +34,7 @@ const MAX_REPLY_BYTES = 64 * 1024;
 const MAX_OUTPUT_TOKENS = 16_000;
 const DEFAULT_DEADLINE_MS = 30 * 60 * 1000;
 
-export const DRAFT_REFUSALS = ["no_provider", "provider_ambiguous", "key_exposed"] as const;
+export const DRAFT_REFUSALS = ["no_provider", "provider_ambiguous", "key_exposed", "model_use_off"] as const;
 
 const refuse = (code: string, detail: string): never => {
   throw new ProbeFaultRefusal(code, detail, "draft-test");
@@ -45,6 +46,8 @@ export interface DraftTestOptions {
   provider?: string;
   model?: string;
   source?: string;
+  /** This command's own answer to "may a model be used?" (modelUse.ts). */
+  modelUse?: "allow" | "deny";
 }
 
 export interface DraftTestDeps extends ProbeFaultDeps {
@@ -296,6 +299,8 @@ async function draft(root: string, opts: DraftTestOptions, deps: DraftTestDeps):
   for (const name of PROVIDER_VARS) if (env[name]) only[name] = env[name];
   const config = resolveProviderConfig(only, { provider: chosen.name, model: chosen.model });
   if (!config) return refuse("no_provider", `${chosen.name} is named, but ${chosen.name === "ollama" ? "OLLAMA_BASE_URL" : `${chosen.name.toUpperCase()}_API_KEY`} is not set in this command's environment.`);
+  // Model use is opt-in: no request is built without the user's yes (or a model on this machine).
+  if (!decideModelUse(env, config, opts.modelUse).allowed) return refuse("model_use_off", MODEL_USE_OFF_LINE);
   // The endpoints are not secrets, but they are settings: redacted from everything printed or recorded, by value.
   const endpoints: Partial<Record<string, string>> = Object.fromEntries(PROVIDER_ENDPOINT_VARS.map((name) => [name, env[name]]));
   const secrets = [...new Set(PROVIDER_VARS.filter((name) => name.endsWith("_API_KEY")).map((name) => env[name]).filter((v): v is string => typeof v === "string" && v.length >= 8))];

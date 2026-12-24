@@ -59,7 +59,8 @@ function draftDeps(provider: FakeProvider | undefined, env: NodeJS.ProcessEnv | 
   return {
     clock: deps.clock,
     runId: () => `run_j1_${++ids}`,
-    env,
+    // A user who has allowed model use (0.2.66: a key alone is not a yes); a test that names an answer keeps it.
+    env: env ? { ORANGEPRO_MODEL_USE: "allow", ...env } : env,
     provider,
     container: (request) => {
       envSeen.push(PROVIDER_VARS.filter((name) => process.env[name] !== undefined));
@@ -156,6 +157,9 @@ describe("opro draft-test (J1)", { timeout: 180_000 }, () => {
     const s = survived();
     const before = runs(s.w);
     expect(await refusal(() => draft(s, new FakeProvider([]), {}))).toMatch(/^no_provider: .*ANTHROPIC_API_KEY/);
+    // Model use is opt-in: a key with no answer is refused before any request is built.
+    expect(await refusal(() => draft(s, new FakeProvider([]), { ANTHROPIC_API_KEY: KEY, ORANGEPRO_MODEL_USE: "ask" }))).toMatch(/^model_use_off: .*Model use is off/);
+    expect(await refusal(() => draft(s, new FakeProvider([]), { ANTHROPIC_API_KEY: KEY, ORANGEPRO_MODEL_USE: "deny" }))).toMatch(/^model_use_off/);
     expect(await refusal(() => draft(s, new FakeProvider([]), { ANTHROPIC_API_KEY: KEY, OPENAI_API_KEY: "sk-openai-0123456789" }))).toMatch(/^provider_ambiguous: .*ANTHROPIC_API_KEY, OPENAI_API_KEY/);
     expect(await refusal(() => draft(s, new FakeProvider([]), { OPENAI_API_KEY: "sk-openai-0123456789" }, { provider: "anthropic" }))).toMatch(/^no_provider: .*anthropic is named/);
     expect(runs(s.w)).toEqual(before);

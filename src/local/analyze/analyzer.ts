@@ -31,7 +31,7 @@ import { extractSymbolsWithMeta, extractTestNames, MAX_SYMBOLS_PER_FILE, type Ex
 import { extractTreeSitterStructure, extractTreeSitterSymbols, treeSitterReady, treeSitterStatus, type TreeSitterStructure } from "./treeSitter/engine.js";
 import { isTreeSitterLanguage } from "./treeSitter/languages.js";
 import { conventionSibling, isConventionLanguage } from "./linkage/conventions.js";
-import { isBoilerplateSymbol, BOILERPLATE_REASON, DOCUMENTED_PRIVATE_REASON, NOT_EXPORTED_REASON, TRIVIAL_BODY_REASON } from "./boilerplate.js";
+import { isBoilerplateSymbol, BOILERPLATE_REASON, DATA_ONLY_CLASS_REASON, DOCUMENTED_PRIVATE_REASON, NOT_EXPORTED_REASON, TRIVIAL_BODY_REASON } from "./boilerplate.js";
 import { entryFileReexports } from "./entryReexports.js";
 import type { NotSupportedEntry } from "./exportShapes.js";
 import { extractCalls, type RawCall } from "./callGraph.js";
@@ -68,9 +68,12 @@ function extractionBackend(language: string): string {
 }
 import { ResolverCache } from "../resolve/resolverCache.js";
 import { confirmationPartialLine } from "../score/coverage.js";
-import { heapGuard, repoRootOf, resolveSpecifier, workspacePackages, runConfirmer, type ConfirmCandidate } from "./confirm.js";
+import { repoRootOf, resolveSpecifier, workspacePackages, type ConfirmCandidate } from "./confirm.js";
+import { runConfirmerIsolated } from "./confirmIsolated.js";
 import { computeRouteLinks, type RouteLinkCounts } from "./routeLinks.js";
+import { computePythonRouteLinks } from "./pyRouteLinks.js";
 import { reexportSpecifiers } from "./reexports.js";
+import { ClassPairing } from "./classPairs.js";
 import { computeReceiverLinks, RECEIVER_CANDIDATE_REASON_PREFIX, type ReceiverCounts } from "./receiverTyping.js";
 
 const DETECTOR = "repo_analyzer";
@@ -684,6 +687,8 @@ function selectRiskScopedConfirmCandidates(input: RiskScopedConfirmInput): { can
 }
 
 export interface AnalyzeOptions {
+  /** Further `.orangeproignore`-format files (absolute paths) whose rules apply to this scan: the workspace's own, when it is not the scanned folder. */
+  extraIgnoreFiles?: string[];
   /** Files whose content the analyzer may read for cheap symbol/framework metadata. */
   readContent?: boolean;
   /** Cap on inferred behavior anchors. Defaults to DEFAULT_MAX_INFERRED_FLOWS; lower to bound a run. */
@@ -729,7 +734,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
   const readContent = opts.readContent !== false;
   const maxFlows = Math.max(1, opts.maxInferredFlows ?? DEFAULT_MAX_INFERRED_FLOWS);
   const maxSymbols = Math.max(1, opts.maxSymbols ?? MAX_TOTAL_SYMBOLS);
-  const ignore = loadIgnore(root);
+  const ignore = loadIgnore(root, opts.extraIgnoreFiles);
   const { files, truncated: filesCapHit, max_files: maxFiles } = walkFilesWithMeta(root, ignore, { maxFiles: opts.maxFiles });
   const publicEntries = packagePublicEntryPaths(
     root,
@@ -821,6 +826,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
   const testFileStems: Array<{ relPath: string; stem: string; dir: string }> = [];
   // TS/JS test+code files fed to the import-graph resolver (Gate 1).
   const resolveFiles: Array<{ abs: string; rel: string; role: "test" | "source" }> = [];
+  const pyRouteFiles: Array<{ abs: string; rel: string; role: "test" | "source" }> = [];
   // Emitted CodeSymbol names per file — the call graph resolves callers/callees
   // ONLY to symbols that actually became nodes (the "known symbol" invariant).
   const symbolsByFile = new Map<string, Set<string>>();
@@ -1063,6 +1069,9 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
 
     if ((role === "test" || role === "code") && (language === "typescript" || language === "javascript")) {
       resolveFiles.push({ abs: file.absPath, rel: file.relPath, role: role === "test" ? "test" : "source" });
+    }
+    if ((role === "test" || role === "code") && language === "python") {
+      pyRouteFiles.push({ abs: file.absPath, rel: file.relPath, role: role === "test" ? "test" : "source" });
     }
     if (role === "test") {
       testFiles++;
@@ -1417,13 +1426,15 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           const { isDts, isInfra, isGeneratedSymbol, isBoilerplate, callableBehaviorCandidate, surfaceExclusionReason, cliFramework } = base;
           const gate = exportGate.get(sym.name);
           const gateReasons = gate && !gate.counted ? gate.reasons : [];
-          const cliDenominatorOverride = base.cliDenominatorOverride && gateReasons.length === 0;
-          const surfaceReason = gate ? (gate.counted ? gate.surfaceReason : null) : base.surfaceReason;
-          const publicApiEntry = gate ? gate.counted && gate.publicApiEntry : base.publicApiEntry;
-          const eligible = gate ? gate.counted : base.eligible;
-          const countedByReach = gate?.counted === true && gate.libraryReach;
+          // SC-04: a Python class whose body only declares data decides nothing; it stays in the graph, uncounted.
+          const dataOnlyClass = sym.symbol_kind === "class" && sym.seen_by !== "local_helper" && treeStructure?.pythonDataOnlyClasses?.includes(sym.name) === true;
+          const cliDenominatorOverride = !dataOnlyClass && base.cliDenominatorOverride && gateReasons.length === 0;
+          const surfaceReason = dataOnlyClass ? null : gate ? (gate.counted ? gate.surfaceReason : null) : base.surfaceReason;
+          const publicApiEntry = !dataOnlyClass && (gate ? gate.counted && gate.publicApiEntry : base.publicApiEntry);
+          const eligible = !dataOnlyClass && (gate ? gate.counted : base.eligible);
+          const countedByReach = !dataOnlyClass && gate?.counted === true && gate.libraryReach;
           const behaviorSurfaceExcluded = callableBehaviorCandidate && surfaceExclusionReason !== null && !cliDenominatorOverride && !countedByReach;
-          const notEntryPointAdjacent = callableBehaviorCandidate && !eligible && !behaviorSurfaceExcluded;
+          const notEntryPointAdjacent = callableBehaviorCandidate && !eligible && !behaviorSurfaceExcluded && !dataOnlyClass;
           const rankingExclusion = builtInRankExclusion(file.relPath) ?? importExclusion;
           const pythonRankingExclusion = treeStructure?.pythonRankingExclusions?.find((candidate) => candidate.symbol === sym.name);
           if (sym.seen_by !== "local_helper" && (isBoilerplate || gateReasons[0] === "trivial_body")) excludedBoilerplate++;
@@ -1458,6 +1469,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                 ...(behaviorSurfaceExcluded ? { denominator_reason_code: "infra_behavior_surface" } : {}),
                 ...(notEntryPointAdjacent ? { denominator_reason_code: "not_entry_point_adjacent" } : {}),
                 ...(gateReasons.length > 0 ? { denominator_reason_code: gateReasons[0], not_counted_because: gateReasons } : {}),
+                ...(dataOnlyClass ? { denominator_reason_code: "data_only_class" } : {}),
                 ...(pythonRankingExclusion
                   ? {
                       ranking_exclusion_code:
@@ -1492,6 +1504,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                   ? GENERATED_CODE_REASON
                   : isBoilerplate
                   ? BOILERPLATE_REASON
+                  : dataOnlyClass
+                  ? DATA_ONLY_CLASS_REASON
                   : gateReasons[0] === "documented_private"
                   ? DOCUMENTED_PRIVATE_REASON
                   : gateReasons[0] === "trivial_body"
@@ -3222,7 +3236,13 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       const pairRoot = repoRootOf(root);
       const wsPkgs = workspacePackages(pairRoot);
       const relByAbs = new Map(resolveFiles.map((f) => [f.abs, f.rel]));
-      const IMPORT_SPEC_RE = /(?:import|export)[^'"\n]*from\s*['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
+      const IMPORT_SPEC_RE = /(?:import|export)\b[^'";]*?\bfrom\s*['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
+      // A class the test reaches without importing it is paired too: the base classes of an
+      // imported class, and the classes a fixture module's `extend<T>(…)` hands its tests.
+      const classPairing = new ClassPairing(
+        (spec, fromAbs) => resolveSpecifier(spec, fromAbs, pairRoot, wsPkgs),
+        (abs) => followReexports(abs, pairRoot, wsPkgs)
+      );
       for (const tf of resolveFiles) {
         if (tf.role !== "test") continue;
         let srcTxt = "";
@@ -3237,7 +3257,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           // A file that only re-exports another module (`module.exports = require('./lib/x')`,
           // `export * from './x'`) is followed to that module, up to three hops, so a test that imports a
           // package's entry file is paired with the file that defines what it calls.
-          for (const implAbs of followReexports(resolvedAbs, pairRoot, wsPkgs)) {
+          const reached = followReexports(resolvedAbs, pairRoot, wsPkgs);
+          for (const implAbs of [...reached, ...reached.flatMap((abs) => classPairing.relatedFiles(abs))]) {
             const implRel = relByAbs.get(implAbs);
             if (!implRel || !eligibleSymbolsByFile.has(implRel)) continue;
             const key = `${tf.rel}|${implRel}`;
@@ -3298,13 +3319,19 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           `Static confirmation skipped: ${involved.size} files exceed the confirmer file limit (${confirmFileLimit}), and no high-risk subset fit. Use \`--base <ref>\` for PR-scoped confirmation, or raise ORANGEPRO_MAX_CONFIRM_FILES.`
         );
       } else {
-        const result = runConfirmer({
+        const isolated = runConfirmerIsolated({
           candidates: scoped.candidates,
           symbolsByImpl: eligibleSymbolsByFile,
           existingSymIds: codeSymbolIds,
-          anchorFile: root,
-          shouldStop: heapGuard(heapFraction > 0 && heapFraction <= 1 ? heapFraction : 0.85)
+          anchorFile: path.join(root, "package.json"),
+          heapFraction: heapFraction > 0 && heapFraction <= 1 ? heapFraction : 0.85
         });
+        const result = isolated.output;
+        if (isolated.mode === "child_reduced_lookup") {
+          warnings.push(`Static confirmation used the compiler's own import rules only: the full import lookup needed more than the ${isolated.heap_mb} MB this machine gives it. Some test links that need a tsconfig alias, an extensionless or folder import may be missing.`);
+        } else if (isolated.mode === "skipped_memory") {
+          warnings.push(`Static confirmation skipped: it needed more than the ${isolated.heap_mb} MB this machine gives it, even with the compiler's own import rules. Use \`--base <ref>\` for PR-scoped confirmation, or lower ORANGEPRO_MAX_CONFIRM_FILES.`);
+        }
         const proofVerifiedAt = scanStartMs;
         const seenEdge = new Set<string>();
         let confirmedPairs = 0;
@@ -3349,6 +3376,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           capped_downgrades: result.capped_downgrades,
           skipped_files_limit: involved.size > confirmFileLimit ? involved.size : 0,
           ...withPartial(partialOf(scoped.candidates.slice(0, result.completed), result.stopped ? "memory" : "file_limit")),
+          ...(isolated.mode !== "in_process" && isolated.mode !== "child" ? { import_lookup: isolated.mode === "child_reduced_lookup" ? "compiler_rules_only" : "skipped" } : {}),
           ...(involved.size > confirmFileLimit
             ? {
                 scoped_by_risk: {
@@ -3424,6 +3452,56 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       warnings.push(`Route linking skipped: ${msg.slice(0, 160)}.`);
+    }
+  }
+  // ---- Python route links (SC-02): a test that sends a request through an HTTP test client built over the
+  // repository's own application links to the route's handler. The client is traced (fixtures, imports,
+  // wrappers), never matched by path alone. Linked evidence, never proof.
+  if (readContent && eligibleSymbolsByFile.size > 0 && pyRouteFiles.some((f) => f.role === "test")) {
+    try {
+      const counted = new Set<string>();
+      for (const [rel, names] of eligibleSymbolsByFile) for (const name of names) counted.add(`sym:${rel}#${name}`);
+      const absByRel = new Map(pyRouteFiles.map((f) => [f.rel, f.abs]));
+      const result = computePythonRouteLinks({
+        files: pyRouteFiles.map((f) => ({ rel: f.rel, role: f.role })),
+        symbols: counted,
+        read: (rel) => {
+          const abs = absByRel.get(rel);
+          if (!abs) return null;
+          try {
+            return readFileSync(abs, "utf8");
+          } catch {
+            return null;
+          }
+        }
+      });
+      const hardPairs = new Set(
+        edges.filter((e) => e.evidence_strength === "hard" && e.relationship_type === "TESTED_BY").map((e) => `${e.to_external_id}|${e.from_external_id}`)
+      );
+      let added = 0;
+      for (const link of result.links) {
+        const testId = `test:${link.testRel}`;
+        if (hardPairs.has(`${testId}|${link.symId}`)) continue;
+        hardPairs.add(`${testId}|${link.symId}`);
+        added++;
+        edges.push(
+          ...makeProofEdges({
+            testRel: link.testRel,
+            symId: link.symId,
+            provenance: prov(link.testRel, hashString(`${link.symId}:route:${link.method} ${link.path}`)),
+            lastVerified: scanStartMs,
+            properties: { route_link: { method: link.method, path: link.path, via: link.via, site: link.site } }
+          })
+        );
+      }
+      if (result.counts.routes > 0 || result.counts.requests > 0) {
+        const c = { ...result.counts, links: added };
+        if (!routeLinkCounts) routeLinkCounts = c;
+        else for (const k of Object.keys(c) as Array<keyof RouteLinkCounts>) routeLinkCounts[k] += c[k];
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`Python route linking skipped: ${msg.slice(0, 160)}.`);
     }
   }
   // ---- Receiver typing (J4): calls through a re-export file and members of a value a factory built from
