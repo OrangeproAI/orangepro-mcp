@@ -9,7 +9,7 @@ import { hashString } from "../util/hash.js";
 import { builtInRankExclusion, TEST_SUPPORT_RANKING_REASON_CODE } from "./rankEligibility.js";
 
 /** Explicit scorer identity. Formula changes require a new value. */
-export const ORS_VERSION = "orangepro.ors.stable_population.v3" as const;
+export const ORS_VERSION = "orangepro.ors.stable_population.v4" as const;
 
 /**
  * How hard a break would be to notice, from the strongest evidence a function has.
@@ -1082,8 +1082,12 @@ function rankRiskGapsUncached(graph: LocalGraph, opts: RiskGapOptions = {}): Ris
       // Endpoint) has no static caller BY CONSTRUCTION; "disconnected" means dead-code
       // shaped, which an entry the framework calls is not. Before per-symbol fan-in,
       // such entries escaped this dampener only through file-split import counts.
+      // Linked tests calling a function show it is not dead code (owner, 11 Dec 2026, J4 batch 2 question 2):
+      // it keeps its full score. Tests still add nothing to its incoming references.
+      const testFiles = testFileCounts.get(s.external_id) ?? 0;
       const disconnected = incoming_refs === 0 && fan_out === 0 && !frameworkInvoked(s);
-      if (disconnected) score = Math.round(score * 0.25 * 10) / 10;
+      const dampened = disconnected && testFiles === 0;
+      if (dampened) score = Math.round(score * 0.25 * 10) / 10;
       const reasons = [
         `ORS ${score} ≈ P${p} × I${i} × D${d}`,
         `${incoming_refs} incoming symbol-specific structural reference${incoming_refs === 1 ? "" : "s"}${incomingBreakdown(s.external_id)}`,
@@ -1098,10 +1102,9 @@ function rankRiskGapsUncached(graph: LocalGraph, opts: RiskGapOptions = {}): Ris
       if (is_new_code) reasons.push("new code (< 30 days)");
       if (disconnected) {
         // Tests are not counted as callers (they add no impact), so never claim "no callers" when tests call it.
-        const testFiles = testFileCounts.get(s.external_id) ?? 0;
         reasons.push(
           testFiles > 0
-            ? `no production callers or callees (called from ${testFiles} test file${testFiles === 1 ? "" : "s"}) — score dampened`
+            ? `no production callers or callees (called from ${testFiles} test file${testFiles === 1 ? "" : "s"}) — not dead code, score kept`
             : "no callers and no callees — structurally disconnected, score dampened"
         );
       }

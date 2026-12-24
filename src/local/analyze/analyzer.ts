@@ -72,6 +72,7 @@ import { heapGuard, repoRootOf, resolveSpecifier, workspacePackages, runConfirme
 import { computeRouteLinks, type RouteLinkCounts } from "./routeLinks.js";
 import { computePythonRouteLinks } from "./pyRouteLinks.js";
 import { reexportSpecifiers } from "./reexports.js";
+import { ClassPairing } from "./classPairs.js";
 import { computeReceiverLinks, RECEIVER_CANDIDATE_REASON_PREFIX, type ReceiverCounts } from "./receiverTyping.js";
 
 const DETECTOR = "repo_analyzer";
@@ -685,6 +686,8 @@ function selectRiskScopedConfirmCandidates(input: RiskScopedConfirmInput): { can
 }
 
 export interface AnalyzeOptions {
+  /** Further `.orangeproignore`-format files (absolute paths) whose rules apply to this scan: the workspace's own, when it is not the scanned folder. */
+  extraIgnoreFiles?: string[];
   /** Files whose content the analyzer may read for cheap symbol/framework metadata. */
   readContent?: boolean;
   /** Cap on inferred behavior anchors. Defaults to DEFAULT_MAX_INFERRED_FLOWS; lower to bound a run. */
@@ -730,7 +733,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
   const readContent = opts.readContent !== false;
   const maxFlows = Math.max(1, opts.maxInferredFlows ?? DEFAULT_MAX_INFERRED_FLOWS);
   const maxSymbols = Math.max(1, opts.maxSymbols ?? MAX_TOTAL_SYMBOLS);
-  const ignore = loadIgnore(root);
+  const ignore = loadIgnore(root, opts.extraIgnoreFiles);
   const { files, truncated: filesCapHit, max_files: maxFiles } = walkFilesWithMeta(root, ignore, { maxFiles: opts.maxFiles });
   const publicEntries = packagePublicEntryPaths(
     root,
@@ -3228,6 +3231,12 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       const wsPkgs = workspacePackages(pairRoot);
       const relByAbs = new Map(resolveFiles.map((f) => [f.abs, f.rel]));
       const IMPORT_SPEC_RE = /(?:import|export)\b[^'";]*?\bfrom\s*['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
+      // A class the test reaches without importing it is paired too: the base classes of an
+      // imported class, and the classes a fixture module's `extend<T>(…)` hands its tests.
+      const classPairing = new ClassPairing(
+        (spec, fromAbs) => resolveSpecifier(spec, fromAbs, pairRoot, wsPkgs),
+        (abs) => followReexports(abs, pairRoot, wsPkgs)
+      );
       for (const tf of resolveFiles) {
         if (tf.role !== "test") continue;
         let srcTxt = "";
@@ -3242,7 +3251,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           // A file that only re-exports another module (`module.exports = require('./lib/x')`,
           // `export * from './x'`) is followed to that module, up to three hops, so a test that imports a
           // package's entry file is paired with the file that defines what it calls.
-          for (const implAbs of followReexports(resolvedAbs, pairRoot, wsPkgs)) {
+          const reached = followReexports(resolvedAbs, pairRoot, wsPkgs);
+          for (const implAbs of [...reached, ...reached.flatMap((abs) => classPairing.relatedFiles(abs))]) {
             const implRel = relByAbs.get(implAbs);
             if (!implRel || !eligibleSymbolsByFile.has(implRel)) continue;
             const key = `${tf.rel}|${implRel}`;

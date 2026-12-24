@@ -1,6 +1,6 @@
 import { loadRiskConfig } from "./score/riskConfig.js";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync, readdirSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -1347,9 +1347,28 @@ function fileReaderFor(root: string) {
   };
 }
 
+/**
+ * The workspace's own `.orangeproignore`, when OrangePro runs from a workspace other than the scanned
+ * folder (J4 item 15, owner yes 11 Dec 2026). Workspace init writes its default rules there; without
+ * this they were written but never applied to the scan. Empty when the two are the same folder.
+ */
+function workspaceIgnoreFiles(workspaceRoot: string, scanRoot: string): string[] {
+  let workspace: string;
+  let scanned: string;
+  try {
+    workspace = realpathSync(workspaceRoot);
+    scanned = realpathSync(scanRoot);
+  } catch {
+    return [];
+  }
+  if (workspace === scanned) return [];
+  const file = join(workspace, ".orangeproignore");
+  return existsSync(file) ? [file] : [];
+}
+
 /** Lightweight content-hash scan (no node building) for freshness checks. */
-function scanFileEntries(root: string): Record<string, ManifestFileEntry> {
-  const ignore = loadIgnore(root);
+function scanFileEntries(root: string, extraIgnoreFiles: string[] = []): Record<string, ManifestFileEntry> {
+  const ignore = loadIgnore(root, extraIgnoreFiles);
   const files = walkFiles(root, ignore);
   const entries: Record<string, ManifestFileEntry> = {};
   for (const f of files) {
@@ -1383,7 +1402,7 @@ function pruneDanglingEdges<E extends { from_external_id: string; to_external_id
 }
 
 /** Discover optional enricher inputs (templates/docs) without LLM. */
-function collectEnricherFragments(root: string, extraPaths: string[], includeMarkdown: boolean) {
+function collectEnricherFragments(root: string, extraPaths: string[], includeMarkdown: boolean, extraIgnoreFiles: string[] = []) {
   const fragments: ReturnType<typeof enrichFromContent>[] = [];
   const reader = fileReaderFor(root);
   const seen = new Set<string>();
@@ -1399,7 +1418,7 @@ function collectEnricherFragments(root: string, extraPaths: string[], includeMar
 
   for (const p of extraPaths) tryFile(p);
 
-  const ignore = loadIgnore(root);
+  const ignore = loadIgnore(root, extraIgnoreFiles);
   for (const f of walkFiles(root, ignore)) {
     const lower = f.relPath.toLowerCase();
     if (lower.endsWith(".csv")) tryFile(f.relPath);
@@ -1606,7 +1625,9 @@ export function opAnalyze(root: string, opts: AnalyzeOptions = {}, deps: Operati
   }
   const parseCache = loadParseCache(paths.graphPath);
   const resolverCache = loadResolverCache(paths.graphPath);
+  const extraIgnoreFiles = workspaceIgnoreFiles(root, scanRoot);
   const analyzeFragment = analyzeRepo(scanRoot, {
+    extraIgnoreFiles,
     readContent: true,
     maxInferredFlows: maxFlowsFromEnv(deps.env),
     maxFiles: maxFilesFromEnv(deps.env),
@@ -1628,7 +1649,7 @@ export function opAnalyze(root: string, opts: AnalyzeOptions = {}, deps: Operati
     /* ignore */
   }
   const extraPaths = (opts.paths ?? []).filter((p) => existsSync(resolve(scanRoot, p)) && /\.(csv|md|mdx|markdown|txt)$/i.test(p));
-  const enrichFragments = collectEnricherFragments(scanRoot, extraPaths, opts.includeMarkdown ?? true);
+  const enrichFragments = collectEnricherFragments(scanRoot, extraPaths, opts.includeMarkdown ?? true, extraIgnoreFiles);
 
   const builtGraph = buildGraphFromFragments(root, scanRoot, analyzeFragment, enrichFragments, now);
   // Applied AI candidate flows must SURVIVE re-analysis, but the stored lane is
@@ -1833,7 +1854,7 @@ export function opStatus(root: string, deps: OperationDeps = defaultDeps()): Sta
   }
 
   const graph = loadGraph(paths.graphPath);
-  const current = scanFileEntries(graph.workspace.root);
+  const current = scanFileEntries(graph.workspace.root, workspaceIgnoreFiles(root, graph.workspace.root));
   const fresh = computeFreshness(graph, current);
   const score = scoreGraph(graph);
 
@@ -4289,7 +4310,8 @@ export function opUpdate(
 
   const old = loadGraph(paths.graphPath);
   const scanRoot = old.workspace.root;
-  const current = scanFileEntries(scanRoot);
+  const extraIgnoreFiles = workspaceIgnoreFiles(root, scanRoot);
+  const current = scanFileEntries(scanRoot, extraIgnoreFiles);
   const fresh = computeFreshness(old, current);
 
   if (opts.force_full_rebuild) {
@@ -4308,7 +4330,8 @@ export function opUpdate(
     deps.clock(),
     maxFlowsFromEnv(deps.env),
     maxFilesFromEnv(deps.env),
-    maxSymbolsFromEnv(deps.env)
+    maxSymbolsFromEnv(deps.env),
+    extraIgnoreFiles
   );
   saveGraph(paths.graphPath, next.graph);
   return {
@@ -4327,14 +4350,15 @@ function incrementalMerge(
   now: string,
   maxInferredFlows?: number,
   maxFiles?: number,
-  maxSymbols?: number
+  maxSymbols?: number,
+  extraIgnoreFiles: string[] = []
 ): { graph: LocalGraph; updated_entities: number; stale_generated_tests: number; warnings: string[] } {
   const changed = new Set(changedFiles);
   // maxSymbols MUST match the analyze run: a lower cap here would drop live
   // exports beyond it from the fresh scan and mark them stale, silently
   // shrinking the denominator on every `opro update`.
-  const freshFragment = analyzeRepo(root, { readContent: true, maxInferredFlows, maxFiles, maxSymbols });
-  const enrichFragments = collectEnricherFragments(root, [], true);
+  const freshFragment = analyzeRepo(root, { readContent: true, maxInferredFlows, maxFiles, maxSymbols, extraIgnoreFiles });
+  const enrichFragments = collectEnricherFragments(root, [], true, extraIgnoreFiles);
   const repoScopeId = freshFragment.sources[0]?.source_scope_id;
 
   // Preserve enricher/manual nodes (non-analyzer); fully refresh analyzer nodes from fresh scan.

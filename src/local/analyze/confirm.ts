@@ -162,7 +162,8 @@ const RENDER_CALLEES = new Set(["render", "mount", "renderHook", "create"]);
 // FAIL (`test.fails`/`it.failing` passing means the behavior is still WRONG), plus the
 // conditional `skipIf`/`runIf` (which we cannot evaluate). Detected ANYWHERE in the
 // callee chain so chained/parametrized forms (`describe.skip.each(...)`) are caught.
-const DISABLED_RUNNER_MARKERS = new Set(["skip", "todo", "fails", "failing", "skipIf", "runIf"]);
+const DISABLED_RUNNER_MARKERS = new Set(["skip", "todo", "fails", "failing", "skipIf", "runIf", "fixme"]);
+const FIXTURE_HOOKS = new Set(["beforeEach", "beforeAll", "afterEach", "afterAll"]);
 const RUNNER_ROOTS = new Set(["it", "test", "specify", "describe", "context", "fit", "fdescribe"]);
 
 /** Root identifier + member names along a (possibly chained/parametrized) call's callee:
@@ -409,6 +410,8 @@ interface BindingSource {
   file: string;
   importedName: string; // source name before any `as`, or "default" / "*"
   typeOnly: boolean;
+  /** Other files the use passes through (a subclass, a fixture module); mocking any of them replaces what runs. */
+  via?: string[];
 }
 
 /**
@@ -1009,7 +1012,17 @@ export function confirmBehaviors(
   const unsafeMemberTargets = new Set<string>();
   const NEST_DI_ASSOCIATED_REASON =
     "NestJS TestingModule DI target proof is associated-only until alias-closure verification lands";
-  type NestInstanceBinding = { className: string; src: BindingSource | null; fromNest: boolean };
+  // `classDecl`: the instance's class, read through the checker, so a method it inherits is
+  // found in the class that declares it. `synthetic`: the class was not resolved against the
+  // implementation file (a subclass declared elsewhere, or a test fixture's class), so its
+  // methods are mapped only through that declaring-class lookup, never by name.
+  type NestInstanceBinding = {
+    className: string;
+    src: BindingSource | null;
+    fromNest: boolean;
+    classDecl?: ts.ClassDeclaration;
+    synthetic?: boolean;
+  };
   type WrapperInstanceBinding = { classDecl: ts.ClassDeclaration; fields: Map<string, NestInstanceBinding> };
   const instanceBindings = new Map<ts.Symbol, NestInstanceBinding>();
   const objectPropertyBindings = new Map<ts.Symbol, Map<string, NestInstanceBinding>>();
@@ -1157,9 +1170,458 @@ export function confirmBehaviors(
     }
     return null;
   };
+  // ---- class identity through the checker: inherited methods and fixture-provided instances ----
+  const fileOf = (node: ts.Node): string => norm(node.getSourceFile().fileName);
+  // The one class declaration a symbol names (following an import alias), or null when it is
+  // not exactly one ordinary class (merged declarations, ambient `declare class`, a .d.ts).
+  const singleClassDeclaration = (symbol: ts.Symbol | undefined): ts.ClassDeclaration | null => {
+    let sym = symbol;
+    if (!sym) return null;
+    if (sym.flags & ts.SymbolFlags.Alias) {
+      try {
+        sym = checker.getAliasedSymbol(sym);
+      } catch {
+        return null;
+      }
+    }
+    const decls = sym.getDeclarations() ?? [];
+    if (decls.length !== 1) return null;
+    const decl = decls[0];
+    if (!ts.isClassDeclaration(decl) || !decl.name) return null;
+    if (decl.getSourceFile().isDeclarationFile || hasModifier(decl, ts.SyntaxKind.DeclareKeyword)) return null;
+    return decl;
+  };
+  const classDeclarationOf = (id: ts.Identifier): ts.ClassDeclaration | null => singleClassDeclaration(checker.getSymbolAtLocation(id));
+  // Does `cls` itself declare an instance member `name`? "unclear" when a computed member name
+  // could be it.
+  const classDeclaresInstanceMember = (cls: ts.ClassDeclaration, name: string): "yes" | "no" | "unclear" => {
+    let unclear = false;
+    for (const member of cls.members) {
+      if (ts.isConstructorDeclaration(member)) {
+        for (const param of member.parameters) {
+          if (ts.isParameterPropertyDeclaration(param, member) && ts.isIdentifier(param.name) && param.name.text === name) return "yes";
+        }
+        continue;
+      }
+      if (!member.name || hasModifier(member, ts.SyntaxKind.StaticKeyword) || ts.isPrivateIdentifier(member.name)) continue;
+      const memberName = propName(member.name);
+      if (memberName === null) {
+        if (ts.isComputedPropertyName(member.name)) unclear = true;
+        continue;
+      }
+      if (memberName === name) return "yes";
+    }
+    return unclear ? "unclear" : "no";
+  };
+  // The class `cls` extends: undefined when it extends nothing, null when the base is not one
+  // plain class the checker can see (a mixin call, an unresolved import).
+  const baseClassOf = (cls: ts.ClassDeclaration): ts.ClassDeclaration | null | undefined => {
+    const clause = cls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
+    if (!clause) return undefined;
+    const base = clause.types[0];
+    return base && ts.isIdentifier(base.expression) ? classDeclarationOf(base.expression) : null;
+  };
+  const MAX_CLASS_CHAIN = 12;
+  const classChain = (start: ts.ClassDeclaration): ts.ClassDeclaration[] => {
+    const chain = [start];
+    let current = start;
+    for (let i = 0; i < MAX_CLASS_CHAIN; i++) {
+      const base = baseClassOf(current);
+      if (!base || chain.includes(base)) break;
+      chain.push(base);
+      current = base;
+    }
+    return chain;
+  };
+  // The first class up the `extends` chain that declares instance member `method`, with the
+  // classes passed on the way. Null when no class declares it or the chain cannot be read.
+  const declaringClassOf = (
+    start: ts.ClassDeclaration,
+    method: string
+  ): { decl: ts.ClassDeclaration; passed: ts.ClassDeclaration[] } | null => {
+    // A cycle anywhere in the chain (or one longer than the limit) is unclear: map nothing.
+    const seen = new Set<ts.ClassDeclaration>([start]);
+    let walk: ts.ClassDeclaration | null | undefined = start;
+    for (let i = 0; ; i++) {
+      if (i >= MAX_CLASS_CHAIN) return null;
+      walk = baseClassOf(walk);
+      if (!walk) break;
+      if (seen.has(walk)) return null;
+      seen.add(walk);
+    }
+    // A member replaced outside a member declaration is unclear: by a class passed on the way
+    // (`this.<name> =` in its body), or on the prototype of any class up to and including the
+    // declaring one, in that class's own file.
+    const replacedOnPrototype = (cls: ts.ClassDeclaration): boolean =>
+      !!cls.name && writesMember(prototypeWritesIn(cls.getSourceFile()).get(cls.name.text), method);
+    const passed: ts.ClassDeclaration[] = [];
+    let current: ts.ClassDeclaration | null | undefined = start;
+    for (let i = 0; current && i < MAX_CLASS_CHAIN; i++) {
+      if (replacedOnPrototype(current)) return null;
+      const declares = classDeclaresInstanceMember(current, method);
+      if (declares === "unclear") return null;
+      if (declares === "yes") return { decl: current, passed };
+      if (writesMember(thisWritesIn(current), method)) return null;
+      passed.push(current);
+      current = baseClassOf(current);
+    }
+    return null;
+  };
+  // Classes of the implementation file, with member targets, on `start`'s chain.
+  const implClassesInChain = (start: ts.ClassDeclaration): ts.ClassDeclaration[] =>
+    classChain(start).filter((c) => fileOf(c) === implNorm && !!c.name && memberTargetsByClass.has(c.name.text));
+  // Class declarations bound by name for inherited lookups, so a patch or spy on an instance of
+  // a subclass also marks the base class's targets unsafe.
+  const classDeclsByName = new Map<string, Set<ts.ClassDeclaration>>();
+  const registerClassDecl = (decl: ts.ClassDeclaration): void => {
+    if (!decl.name) return;
+    const set = classDeclsByName.get(decl.name.text) ?? new Set<ts.ClassDeclaration>();
+    set.add(decl);
+    classDeclsByName.set(decl.name.text, set);
+  };
+  // Every target a member `method` of `className` may stand for: the direct name, and the
+  // declaring class's target for a class bound through the checker. An unreadable chain marks
+  // every same-named target on it.
+  const memberTargetsForClassName = (className: string, method: string): string[] => {
+    const out = new Set<string>();
+    if (nameSet.has(`${className}.${method}`)) out.add(`${className}.${method}`);
+    for (const decl of classDeclsByName.get(className) ?? []) {
+      const found = declaringClassOf(decl, method);
+      if (found) {
+        const targetName = `${found.decl.name?.text}.${method}`;
+        if (fileOf(found.decl) === implNorm && nameSet.has(targetName)) out.add(targetName);
+        continue;
+      }
+      for (const c of implClassesInChain(decl)) {
+        const targetName = `${c.name?.text}.${method}`;
+        if (nameSet.has(targetName)) out.add(targetName);
+      }
+    }
+    return [...out];
+  };
+  type MemberTarget = { targetName: string; src: BindingSource | null; synthetic: boolean };
+  // The target a call `instance.method()` maps to. A binding resolved against the implementation
+  // keeps its direct `Class.method` target; otherwise the method maps to the class in the
+  // `extends` chain that declares it, and only when that class is in the implementation file.
+  const memberTargetOfBinding = (binding: NestInstanceBinding, method: string): MemberTarget | null => {
+    const direct = `${binding.className}.${method}`;
+    if (!binding.synthetic && nameSet.has(direct)) return { targetName: direct, src: binding.src, synthetic: false };
+    if (!binding.classDecl) return null;
+    const found = declaringClassOf(binding.classDecl, method);
+    if (!found?.decl.name || fileOf(found.decl) !== implNorm) return null;
+    const targetName = `${found.decl.name.text}.${method}`;
+    if (!nameSet.has(targetName)) return null;
+    const via = new Set<string>(binding.src?.via ?? []);
+    if (binding.src) via.add(binding.src.file);
+    for (const c of found.passed) via.add(fileOf(c));
+    return {
+      targetName,
+      src: { file: implNorm, importedName: found.decl.name.text, typeOnly: binding.src?.typeOnly ?? false, via: [...via].sort() },
+      synthetic: true
+    };
+  };
+  // A target reached without importing it (inherited, or through a fixture) counts as a
+  // runtime import only at a use that runs: not in a skipped test, a mock factory or a type.
+  const syntheticUseAllowed = (node: ts.Node): boolean => {
+    const anc = classifyAncestors(node);
+    return !anc.inImportOrExport && !anc.inTypeContext && !anc.inSkipped && !anc.inMockFactory;
+  };
+  const markSyntheticImport = (target: MemberTarget): void => {
+    const st = stateFor(target.targetName);
+    st.importedRuntime = true;
+    if (target.src) st.importSources.push(target.src);
+  };
+  // ---- test fixtures: `export const test = base.extend<T>({ key: async (…, use) => use(new C(…)) })` ----
+  // A test callback's destructured parameter `{ key }` is bound to class C only when all of
+  // these hold: the test function is a const initialised by `<x>.extend<T>(<object literal>)`;
+  // T is a type literal, or a local alias or interface of one, without generics or heritage;
+  // T's member for `key` is a plain reference to one class; and the fixture's own function
+  // hands `use` nothing but `new C(…)` (directly, or through a const only used as a method
+  // receiver). Anything else binds nothing.
+  type FixtureEntry = { classDecl: ts.ClassDeclaration; files: string[] };
+  const fixtureTestDeclOf = (id: ts.Identifier): ts.VariableDeclaration | null => {
+    let sym = checker.getSymbolAtLocation(id);
+    if (!sym) return null;
+    if (sym.flags & ts.SymbolFlags.Alias) {
+      try {
+        sym = checker.getAliasedSymbol(sym);
+      } catch {
+        return null;
+      }
+    }
+    const decls = sym.getDeclarations() ?? [];
+    if (decls.length !== 1) return null;
+    const decl = decls[0];
+    if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer) return null;
+    const list = decl.parent;
+    if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Const) === 0) return null;
+    const init = unwrapExpression(decl.initializer);
+    if (
+      !ts.isCallExpression(init) ||
+      !ts.isPropertyAccessExpression(init.expression) ||
+      init.expression.name.text !== "extend" ||
+      init.typeArguments?.length !== 1 ||
+      init.arguments.length !== 1
+    ) {
+      return null;
+    }
+    return decl;
+  };
+  const fixtureTypeMembers = (node: ts.TypeNode): Map<string, ts.TypeNode> | null => {
+    let members: readonly ts.TypeElement[] | null = null;
+    if (ts.isTypeLiteralNode(node)) members = node.members;
+    else if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && !node.typeArguments?.length) {
+      let sym = checker.getSymbolAtLocation(node.typeName);
+      if (sym && sym.flags & ts.SymbolFlags.Alias) {
+        try {
+          sym = checker.getAliasedSymbol(sym);
+        } catch {
+          return null;
+        }
+      }
+      const decls = sym?.getDeclarations() ?? [];
+      if (decls.length !== 1) return null;
+      const decl = decls[0];
+      if (ts.isTypeAliasDeclaration(decl) && !decl.typeParameters?.length && ts.isTypeLiteralNode(decl.type)) members = decl.type.members;
+      else if (ts.isInterfaceDeclaration(decl) && !decl.typeParameters?.length && !decl.heritageClauses?.length) members = decl.members;
+    }
+    if (!members) return null;
+    const out = new Map<string, ts.TypeNode>();
+    for (const member of members) {
+      if (!ts.isPropertySignature(member) || !member.type || member.questionToken) continue;
+      const key = propName(member.name);
+      if (key !== null) out.set(key, member.type);
+    }
+    return out;
+  };
+  const fixtureProvidesNew = (prop: ts.ObjectLiteralElementLike, cls: ts.ClassDeclaration): boolean => {
+    let fn: ts.FunctionLikeDeclaration | null = null;
+    if (ts.isMethodDeclaration(prop)) fn = prop;
+    else if (ts.isPropertyAssignment(prop)) {
+      let init = unwrapExpression(prop.initializer);
+      if (ts.isArrayLiteralExpression(init)) {
+        const first = init.elements[0];
+        if (!first || !ts.isExpression(first)) return false;
+        init = unwrapExpression(first);
+      }
+      if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) fn = init;
+    }
+    const body = fn?.body;
+    if (!fn || !body || fn.parameters.length < 2 || !ts.isIdentifier(fn.parameters[1].name)) return false;
+    const useSym = checker.getSymbolAtLocation(fn.parameters[1].name);
+    if (!useSym) return false;
+    const isNewOfClass = (expr: ts.Expression): boolean => {
+      const value = unwrapExpression(expr);
+      return ts.isNewExpression(value) && ts.isIdentifier(value.expression) && classDeclarationOf(value.expression) === cls;
+    };
+    const handed = new Set<ts.Symbol>();
+    let useCalls = 0;
+    let ok = true;
+    const walk = (n: ts.Node): void => {
+      if (!ok) return;
+      if (ts.isShorthandPropertyAssignment(n) && checker.getShorthandAssignmentValueSymbol(n) === useSym) {
+        ok = false;
+        return;
+      }
+      if (ts.isIdentifier(n) && checker.getSymbolAtLocation(n) === useSym) {
+        const call = n.parent;
+        if (!ts.isCallExpression(call) || call.expression !== n || call.arguments.length !== 1) {
+          ok = false;
+          return;
+        }
+        useCalls++;
+        const arg = unwrapExpression(call.arguments[0]);
+        if (isNewOfClass(arg)) return;
+        const argSym = ts.isIdentifier(arg) ? checker.getSymbolAtLocation(arg) : undefined;
+        if (!argSym) {
+          ok = false;
+          return;
+        }
+        handed.add(argSym);
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(body);
+    if (!ok || useCalls === 0) return false;
+    for (const sym of handed) {
+      const decls = sym.getDeclarations() ?? [];
+      if (decls.length !== 1) return false;
+      const decl = decls[0];
+      if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) || !decl.initializer || !nodeContains(body, decl)) return false;
+      const list = decl.parent;
+      if (!ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Const) === 0 || !isNewOfClass(decl.initializer)) return false;
+      const declName = decl.name;
+      let refsOk = true;
+      const check = (n: ts.Node): void => {
+        if (!refsOk) return;
+        if (ts.isShorthandPropertyAssignment(n) && checker.getShorthandAssignmentValueSymbol(n) === sym) {
+          refsOk = false;
+          return;
+        }
+        if (ts.isIdentifier(n) && n !== declName && checker.getSymbolAtLocation(n) === sym) {
+          const p = n.parent;
+          const isUseArg =
+            ts.isCallExpression(p) &&
+            p.arguments.length === 1 &&
+            p.arguments[0] === n &&
+            ts.isIdentifier(p.expression) &&
+            checker.getSymbolAtLocation(p.expression) === useSym;
+          const isMethodReceiver =
+            ts.isPropertyAccessExpression(p) && p.expression === n && ts.isCallExpression(p.parent) && p.parent.expression === p;
+          if (!isUseArg && !isMethodReceiver) refsOk = false;
+        }
+        ts.forEachChild(n, check);
+      };
+      check(body);
+      if (!refsOk) return false;
+    }
+    return true;
+  };
+  const fixtureMaps = new Map<ts.VariableDeclaration, Map<string, FixtureEntry> | null>();
+  const fixtureMapOf = (decl: ts.VariableDeclaration, depth = 0): Map<string, FixtureEntry> | null => {
+    if (fixtureMaps.has(decl)) return fixtureMaps.get(decl) ?? null;
+    fixtureMaps.set(decl, null); // a cycle reads as unreadable
+    const result = readFixtureMap(decl, depth);
+    fixtureMaps.set(decl, result);
+    return result;
+  };
+  // A fixture module that can change the instance or a class outside the fixture function binds
+  // nothing: an auto fixture, a hook, a `.use(…)` on an extended test, or a prototype write.
+  const fixtureModuleChangesInstances = (sf: ts.SourceFile): boolean => {
+    if (prototypeWritesIn(sf).size > 0) return true;
+    let found = false;
+    const walk = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isArrayLiteralExpression(n)) {
+        for (const el of n.elements) {
+          if (!ts.isObjectLiteralExpression(el)) continue;
+          for (const prop of el.properties) {
+            if (prop.name && propName(prop.name) === "auto") {
+              const value = ts.isPropertyAssignment(prop) ? unwrapExpression(prop.initializer) : null;
+              if (!value || value.kind !== ts.SyntaxKind.FalseKeyword) found = true;
+            }
+          }
+        }
+      }
+      if (ts.isCallExpression(n)) {
+        const callee = unwrapExpression(n.expression);
+        const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
+        if (FIXTURE_HOOKS.has(name)) found = true;
+        if (
+          name === "use" &&
+          ts.isPropertyAccessExpression(callee) &&
+          ts.isIdentifier(unwrapExpression(callee.expression)) &&
+          fixtureTestDeclOf(unwrapExpression(callee.expression) as ts.Identifier)
+        ) {
+          found = true;
+        }
+      }
+      if (!found) ts.forEachChild(n, walk);
+    };
+    walk(sf);
+    return found;
+  };
+  const readFixtureMap = (decl: ts.VariableDeclaration, depth: number): Map<string, FixtureEntry> | null => {
+    if (fixtureModuleChangesInstances(decl.getSourceFile())) return null;
+    const call = unwrapExpression(decl.initializer as ts.Expression) as ts.CallExpression;
+    const arg = unwrapExpression(call.arguments[0]);
+    if (!ts.isObjectLiteralExpression(arg)) return null;
+    const own = new Map<string, ts.ObjectLiteralElementLike>();
+    for (const prop of arg.properties) {
+      if (ts.isSpreadAssignment(prop) || !prop.name) return null;
+      const key = propName(prop.name);
+      if (key === null) return null;
+      own.set(key, prop);
+    }
+    const members = fixtureTypeMembers((call.typeArguments as ts.NodeArray<ts.TypeNode>)[0]);
+    if (!members) return null;
+    const file = fileOf(decl);
+    const out = new Map<string, FixtureEntry>();
+    // Fixtures of an extended local test carry over unless this call redefines them.
+    const receiver = unwrapExpression((call.expression as ts.PropertyAccessExpression).expression);
+    const baseDecl = depth < 4 && ts.isIdentifier(receiver) ? fixtureTestDeclOf(receiver) : null;
+    for (const [key, entry] of (baseDecl ? fixtureMapOf(baseDecl, depth + 1) : null) ?? []) {
+      if (!own.has(key) && !members.has(key)) out.set(key, { classDecl: entry.classDecl, files: [...new Set([...entry.files, file])] });
+    }
+    for (const [key, typeNode] of members) {
+      if (!ts.isTypeReferenceNode(typeNode) || !ts.isIdentifier(typeNode.typeName) || typeNode.typeArguments?.length) continue;
+      const cls = classDeclarationOf(typeNode.typeName);
+      const prop = own.get(key);
+      if (!cls?.name || !prop || !fixtureProvidesNew(prop, cls)) continue;
+      out.set(key, { classDecl: cls, files: [file] });
+    }
+    return out;
+  };
+  // Fixture keys this test file overrides with `<test>.use({ … })`: those keys bind nothing here.
+  const fixtureOverrides = new Map<ts.VariableDeclaration, Set<string> | "all">();
+  const collectFixtureOverrides = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "use" &&
+      ts.isIdentifier(node.expression.expression)
+    ) {
+      const decl = fixtureTestDeclOf(node.expression.expression);
+      if (decl) {
+        const current = fixtureOverrides.get(decl);
+        const arg = node.arguments[0] ? unwrapExpression(node.arguments[0]) : undefined;
+        if (current !== "all") {
+          const keys = current ?? new Set<string>();
+          let all = !arg || !ts.isObjectLiteralExpression(arg);
+          if (arg && ts.isObjectLiteralExpression(arg)) {
+            for (const prop of arg.properties) {
+              const key = !ts.isSpreadAssignment(prop) && prop.name ? propName(prop.name) : null;
+              if (key === null) all = true;
+              else keys.add(key);
+            }
+          }
+          fixtureOverrides.set(decl, all ? "all" : keys);
+        }
+      }
+    }
+    ts.forEachChild(node, collectFixtureOverrides);
+  };
+  const bindFixtureParameters = (call: ts.CallExpression): void => {
+    const root = calleeRootId(call);
+    const decl = root ? fixtureTestDeclOf(root) : null;
+    if (!decl) return;
+    const overrides = fixtureOverrides.get(decl);
+    if (overrides === "all") return;
+    const map = fixtureMapOf(decl);
+    if (!map || map.size === 0) return;
+    for (const arg of call.arguments) {
+      if (!ts.isArrowFunction(arg) && !ts.isFunctionExpression(arg)) continue;
+      const first = arg.parameters[0];
+      if (!first || first.initializer || !ts.isObjectBindingPattern(first.name)) continue;
+      for (const el of first.name.elements) {
+        if (el.dotDotDotToken || el.initializer || !ts.isIdentifier(el.name)) continue;
+        const key = el.propertyName ? propName(el.propertyName) : el.name.text;
+        if (key === null || overrides?.has(key)) continue;
+        const entry = map.get(key);
+        const cls = entry?.classDecl;
+        if (!entry || !cls?.name || implClassesInChain(cls).length === 0) continue;
+        const sym = checker.getSymbolAtLocation(el.name);
+        if (!sym) continue;
+        registerClassDecl(cls);
+        instanceBindings.set(sym, {
+          className: cls.name.text,
+          src: { file: fileOf(cls), importedName: cls.name.text, typeOnly: false, via: entry.files },
+          fromNest: false,
+          classDecl: cls,
+          synthetic: true
+        });
+      }
+    }
+  };
   const markClassUnsafe = (className: string | null): void => {
     if (!className) return;
     for (const targetName of memberTargetsByClass.get(className) ?? []) unsafeMemberTargets.add(targetName);
+    for (const decl of classDeclsByName.get(className) ?? []) {
+      for (const c of implClassesInChain(decl)) {
+        for (const targetName of memberTargetsByClass.get(c.name?.text ?? "") ?? []) unsafeMemberTargets.add(targetName);
+      }
+    }
   };
   const propName = (name: ts.PropertyName): string | null => {
     if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) return name.text;
@@ -1191,7 +1653,7 @@ export function confirmBehaviors(
       markClassUnsafe(className);
       return;
     }
-    if (nameSet.has(`${className}.${method}`)) unsafeMemberTargets.add(`${className}.${method}`);
+    for (const targetName of memberTargetsForClassName(className, method)) unsafeMemberTargets.add(targetName);
   };
   const classNameFromNestGetCall = (expr: ts.Expression): string | null => {
     return bindingFromNestGetCall(expr)?.className ?? null;
@@ -1310,7 +1772,16 @@ export function confirmBehaviors(
     const receiver = unwrapExpression(expr);
     if (ts.isIdentifier(receiver)) {
       const sym = checker.getSymbolAtLocation(receiver);
-      return (sym ? constructorBindings.get(sym) : null) ?? classNameFromToken(receiver);
+      const known = (sym ? constructorBindings.get(sym) : null) ?? classNameFromToken(receiver);
+      if (known) return known;
+      // A subclass declared outside the implementation: patching its prototype can replace an
+      // inherited target, so it is known by name for unsafe marking.
+      const decl = classDeclarationOf(receiver);
+      if (decl?.name && fileOf(decl) !== implNorm && implClassesInChain(decl).length > 0) {
+        registerClassDecl(decl);
+        return decl.name.text;
+      }
+      return null;
     }
     if (ts.isPropertyAccessExpression(receiver) && receiver.name.text === "constructor") {
       return classNameFromNestInstanceExpr(receiver.expression);
@@ -1524,7 +1995,7 @@ export function confirmBehaviors(
         markClassUnsafe(className);
         continue;
       }
-      if (nameSet.has(`${className}.${name}`)) unsafeMemberTargets.add(`${className}.${name}`);
+      for (const targetName of memberTargetsForClassName(className, name)) unsafeMemberTargets.add(targetName);
     }
   };
   function mutatorNameFromExpr(expr: ts.Expression): string | null {
@@ -1713,7 +2184,8 @@ export function confirmBehaviors(
           const className = classForThisProp(left.expression);
           const memberName = propertyAccessName(left);
           if (className && memberName) {
-            if (nameSet.has(`${className}.${memberName}`)) unsafeMemberTargets.add(`${className}.${memberName}`);
+            const targets = memberTargetsForClassName(className, memberName);
+            if (targets.length > 0) for (const targetName of targets) unsafeMemberTargets.add(targetName);
             else markClassUnsafe(className);
           }
         }
@@ -1741,7 +2213,8 @@ export function confirmBehaviors(
           const hasFn = e.elements.some((el) => ts.isExpression(el) && (ts.isArrowFunction(unwrapExpression(el)) || ts.isFunctionExpression(unwrapExpression(el))));
           const resolvedClass = className ? classNameForMutableReceiver(className) : null;
           if (resolvedClass && hasFn) {
-            if (method && nameSet.has(`${resolvedClass}.${method}`)) unsafeMemberTargets.add(`${resolvedClass}.${method}`);
+            const targets = method ? memberTargetsForClassName(resolvedClass, method) : [];
+            if (targets.length > 0) for (const targetName of targets) unsafeMemberTargets.add(targetName);
             else markClassUnsafe(resolvedClass);
           }
           scan(e);
@@ -1864,7 +2337,7 @@ export function confirmBehaviors(
       objectPropertyBindings.set(sym, existing);
     }
   };
-  const classBindingFromExpr = (expr: ts.Expression, requireNest: boolean): { className: string; src: BindingSource | null; fromNest: boolean } | null => {
+  const classBindingFromExpr = (expr: ts.Expression, requireNest: boolean): NestInstanceBinding | null => {
     const value = unwrapExpression(expr);
     const loadedDefault = loadedDefaultClassBinding(value);
     if (loadedDefault) return loadedDefault;
@@ -1876,8 +2349,18 @@ export function confirmBehaviors(
     if (ts.isNewExpression(value) && ts.isIdentifier(value.expression)) {
       const src = importSourceOf(value.expression);
       const resolved = classNameFromToken(value.expression);
-      if (!resolved || !memberTargetsByClass.has(resolved)) return null;
-      return { className: resolved, src, fromNest: false };
+      // The constructed class through the checker: when a class of the implementation sits
+      // above it in the `extends` chain, a method it inherits maps to that class.
+      const decl = classDeclarationOf(value.expression);
+      const inheritsFromImpl = !!decl && implClassesInChain(decl).some((c) => c !== decl);
+      if (resolved && memberTargetsByClass.has(resolved)) {
+        if (!decl || !inheritsFromImpl || decl.name?.text !== resolved) return { className: resolved, src, fromNest: false };
+        registerClassDecl(decl);
+        return { className: resolved, src, fromNest: false, classDecl: decl, synthetic: fileOf(decl) !== implNorm };
+      }
+      if (!decl?.name || !inheritsFromImpl) return null;
+      registerClassDecl(decl);
+      return { className: decl.name.text, src, fromNest: false, classDecl: decl, synthetic: fileOf(decl) !== implNorm };
     }
     const nestClass = classNameFromNestGetCall(value);
     if (nestClass) {
@@ -1936,8 +2419,9 @@ export function confirmBehaviors(
     const sym = checker.getSymbolAtLocation(id);
     const binding = sym ? instanceBindings.get(sym) : undefined;
     if (!binding) return null;
-    const targetName = `${binding.className}.${p.name.text}`;
-    if (!nameSet.has(targetName)) return null;
+    const target = memberTargetOfBinding(binding, p.name.text);
+    if (!target) return null;
+    const targetName = target.targetName;
     if (binding.fromNest) {
       stateFor(targetName).nonRuntimeReasons.add(NEST_DI_ASSOCIATED_REASON);
       return null;
@@ -1951,6 +2435,7 @@ export function confirmBehaviors(
       stateFor(targetName).nonRuntimeReasons.add("runtime use is outside any test block");
       return null;
     }
+    if (target.synthetic) markSyntheticImport(target);
     return {
       targetName,
       use: {
@@ -1958,7 +2443,7 @@ export function confirmBehaviors(
         useExpr: call,
         kind: "value",
         block: tb,
-        src: binding.src,
+        src: target.src,
       }
     };
   };
@@ -1969,8 +2454,11 @@ export function confirmBehaviors(
     const method = callee.name.text;
     const binding = bindingFromNestInstanceExpr(callee.expression);
     if (!binding) return null;
-    const targetName = `${binding.className}.${method}`;
-    if (!nameSet.has(targetName)) return null;
+    const target = memberTargetOfBinding(binding, method);
+    if (!target) return null;
+    // A call in a disabled test (skip, fixme, …) or a mock factory never runs the target.
+    if (!syntheticUseAllowed(call)) return null;
+    const targetName = target.targetName;
     if (binding.fromNest) {
       stateFor(targetName).nonRuntimeReasons.add(NEST_DI_ASSOCIATED_REASON);
       return null;
@@ -1984,6 +2472,7 @@ export function confirmBehaviors(
       stateFor(targetName).nonRuntimeReasons.add("runtime use is outside any test block");
       return null;
     }
+    if (target.synthetic) markSyntheticImport(target);
     return {
       targetName,
       use: {
@@ -1991,7 +2480,7 @@ export function confirmBehaviors(
         useExpr: call,
         kind: "value",
         block: tb,
-        src: binding.src,
+        src: target.src,
       }
     };
   };
@@ -2035,10 +2524,16 @@ export function confirmBehaviors(
             ts.isIdentifier(unwrapExpression(callee.expression)) &&
             checker.getSymbolAtLocation(unwrapExpression(callee.expression) as ts.Identifier) === paramSym
           ) {
-            const targetName = `${binding.className}.${callee.name.text}`;
-            if (nameSet.has(targetName) && !unsafeMemberTargets.has(targetName)) {
+            const target = memberTargetOfBinding(binding, callee.name.text);
+            const targetName = target?.targetName ?? "";
+            if (
+              target &&
+              !unsafeMemberTargets.has(targetName) &&
+              (!target.synthetic || (syntheticUseAllowed(call) && syntheticUseAllowed(n)))
+            ) {
               const tb = enclosingTestBlock(call);
               if (tb) {
+                if (target.synthetic) markSyntheticImport(target);
                 out.push({
                   targetName,
                   use: {
@@ -2046,7 +2541,7 @@ export function confirmBehaviors(
                     useExpr: call,
                     kind: "value",
                     block: tb,
-                    src: binding.src,
+                    src: target.src,
                   }
                 });
               }
@@ -2064,6 +2559,7 @@ export function confirmBehaviors(
     if (ts.isCallExpression(node)) {
       const c = calleeText(node);
       if (isNestTestingModuleCall(node)) hasNestTestingModuleHarness = true;
+      bindFixtureParameters(node);
       markSpyOrPatch(node);
       const callMemberUse = memberUseForCall(node);
       if (callMemberUse) stateFor(callMemberUse.targetName).runtimeUses.push(callMemberUse.use);
@@ -2184,6 +2680,7 @@ export function confirmBehaviors(
     }
     ts.forEachChild(node, visit);
   };
+  collectFixtureOverrides(testSf);
   visit(testSf);
 
   // If the test MOCKS a framework package that provides render/screen/act, those helpers
@@ -2357,7 +2854,8 @@ export function confirmBehaviors(
   };
 
   const implMocked = mockedFiles.has(implNorm);
-  const srcMocked = (s: BindingSource): boolean => implMocked || mockedFiles.has(s.file);
+  const srcMocked = (s: BindingSource): boolean =>
+    implMocked || mockedFiles.has(s.file) || (s.via ?? []).some((f) => mockedFiles.has(f));
   for (const name of behaviorNames) {
     const st = stateFor(name);
     // CONFIRMED iff some runtime use's OWN binding is a clean, non-mocked terminal
@@ -2392,7 +2890,7 @@ export function confirmBehaviors(
       out.set(name, { verdict: "inferred", reason: "type-only import — no runtime value is exercised", rejected_conjunct: 2 });
       continue;
     }
-    if (implMocked || st.importSources.some((s) => mockedFiles.has(s.file))) {
+    if (implMocked || st.importSources.some(srcMocked)) {
       out.set(name, { verdict: "inferred", reason: "the imported module is mocked — the test does not hit real code", rejected_conjunct: 4 });
       continue;
     }
@@ -2425,6 +2923,102 @@ export function confirmBehaviors(
   }
   return out;
 }
+
+/** What a file or class body writes onto members outside class member declarations. */
+interface MemberWrites {
+  names: Set<string>;
+  /** A write whose member name cannot be read (a computed key, `Object.assign`, a whole prototype). */
+  any: boolean;
+}
+const emptyWrites = (): MemberWrites => ({ names: new Set<string>(), any: false });
+const isAssignmentKind = (kind: ts.SyntaxKind): boolean => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
+const stripParens = (e: ts.Expression): ts.Expression => {
+  let x = e;
+  while (ts.isParenthesizedExpression(x) || ts.isAsExpression(x) || ts.isNonNullExpression(x) || ts.isSatisfiesExpression(x) || ts.isTypeAssertionExpression(x)) x = x.expression;
+  return x;
+};
+/** `C.prototype` (or `C["prototype"]`) -> "C". */
+function prototypeOwner(expr: ts.Expression): string | null {
+  const e = stripParens(expr);
+  const key = ts.isPropertyAccessExpression(e) ? e.name.text : ts.isElementAccessExpression(e) && ts.isStringLiteralLike(e.argumentExpression) ? e.argumentExpression.text : null;
+  if (key !== "prototype") return null;
+  const owner = stripParens((e as ts.PropertyAccessExpression | ts.ElementAccessExpression).expression);
+  return ts.isIdentifier(owner) ? owner.text : null;
+}
+const PROTOTYPE_KEYED_WRITERS = new Set(["Object.defineProperty", "Reflect.defineProperty", "Reflect.set"]);
+const PROTOTYPE_BULK_WRITERS = new Set(["Object.defineProperties", "Object.assign", "Object.setPrototypeOf", "Reflect.setPrototypeOf"]);
+const prototypeWriteCache = new WeakMap<ts.SourceFile, Map<string, MemberWrites>>();
+/** Per class name: the members a file writes onto `<Class>.prototype` (assignment, defineProperty, Object.assign, …). */
+function prototypeWritesIn(sf: ts.SourceFile): Map<string, MemberWrites> {
+  const cached = prototypeWriteCache.get(sf);
+  if (cached) return cached;
+  const out = new Map<string, MemberWrites>();
+  const at = (owner: string): MemberWrites => {
+    const w = out.get(owner) ?? emptyWrites();
+    out.set(owner, w);
+    return w;
+  };
+  const walk = (n: ts.Node): void => {
+    if (ts.isBinaryExpression(n) && isAssignmentKind(n.operatorToken.kind)) {
+      const left = stripParens(n.left);
+      const whole = prototypeOwner(left);
+      if (whole) at(whole).any = true; // C.prototype = { … }
+      if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
+        const owner = prototypeOwner(left.expression);
+        if (owner) {
+          if (ts.isPropertyAccessExpression(left)) at(owner).names.add(left.name.text);
+          else if (ts.isStringLiteralLike(left.argumentExpression) || ts.isNumericLiteral(left.argumentExpression)) at(owner).names.add(left.argumentExpression.text);
+          else at(owner).any = true;
+        }
+      }
+    }
+    if (ts.isCallExpression(n) && n.arguments.length > 0) {
+      const callee = calleeText(n);
+      const owner = prototypeOwner(n.arguments[0]);
+      if (owner && PROTOTYPE_BULK_WRITERS.has(callee)) at(owner).any = true;
+      if (owner && PROTOTYPE_KEYED_WRITERS.has(callee)) {
+        const key = n.arguments[1] ? stripParens(n.arguments[1]) : undefined;
+        if (key && (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))) at(owner).names.add(key.text);
+        else at(owner).any = true;
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(sf);
+  prototypeWriteCache.set(sf, out);
+  return out;
+}
+const thisWriteCache = new WeakMap<ts.ClassDeclaration, MemberWrites>();
+/** The members a class body writes through `this.<name> =` / `this["<name>"] =` (any function in it). */
+function thisWritesIn(cls: ts.ClassDeclaration): MemberWrites {
+  const cached = thisWriteCache.get(cls);
+  if (cached) return cached;
+  const out = emptyWrites();
+  const walk = (n: ts.Node): void => {
+    if (ts.isBinaryExpression(n) && isAssignmentKind(n.operatorToken.kind)) {
+      const left = stripParens(n.left);
+      if ((ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) && stripParens(left.expression).kind === ts.SyntaxKind.ThisKeyword) {
+        if (ts.isPropertyAccessExpression(left)) out.names.add(left.name.text);
+        else if (ts.isStringLiteralLike(left.argumentExpression) || ts.isNumericLiteral(left.argumentExpression)) out.names.add(left.argumentExpression.text);
+        else out.any = true;
+      }
+    }
+    if (ts.isCallExpression(n) && n.arguments.length > 0 && stripParens(n.arguments[0]).kind === ts.SyntaxKind.ThisKeyword) {
+      const callee = calleeText(n);
+      if (PROTOTYPE_BULK_WRITERS.has(callee)) out.any = true;
+      if (PROTOTYPE_KEYED_WRITERS.has(callee)) {
+        const key = n.arguments[1] ? stripParens(n.arguments[1]) : undefined;
+        if (key && (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))) out.names.add(key.text);
+        else out.any = true;
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(cls);
+  thisWriteCache.set(cls, out);
+  return out;
+}
+const writesMember = (w: MemberWrites | undefined, name: string): boolean => !!w && (w.any || w.names.has(name));
 
 /** `expect(X)` with X the bare binding — a shallow reference, not a runtime use. */
 function isExpectArg(id: ts.Identifier): boolean {

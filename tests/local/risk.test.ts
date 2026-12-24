@@ -162,7 +162,7 @@ describe("rankRiskGaps", () => {
     const after = rankRiskGaps(g, { limit: 10, repoRoot: "" });
     const afterA = after.find((row) => row.id === a.external_id);
 
-    expect(ORS_VERSION).toBe("orangepro.ors.stable_population.v3");
+    expect(ORS_VERSION).toBe("orangepro.ors.stable_population.v4");
     expect(afterA?.risk_score).toBe(beforeA?.risk_score);
     expect(afterA?.probability).toBe(beforeA?.probability);
     expect(afterA?.impact).toBe(beforeA?.impact);
@@ -433,8 +433,12 @@ describe("risk report trust safeguards", () => {
     })) as unknown as typeof g.edges;
     const after = rankRiskGaps(g, { limit: 5, includeAssociated: true }).find((r) => r.id === id);
     expect(before?.reasons.join(" ")).toContain("no callers and no callees — structurally disconnected, score dampened");
-    expect(after?.reasons.join(" ")).toContain("no production callers or callees (called from 2 test files) — score dampened");
+    expect(after?.reasons.join(" ")).toContain("no production callers or callees (called from 2 test files) — not dead code, score kept");
     expect(after?.reasons.join(" ")).not.toContain("no callers and no callees");
+    expect(after?.reasons.join(" ")).not.toContain("score dampened");
+    // Linked tests show the function is not dead code: no ×0.25 (×4). Linking also halves D (no test 10 → linked 5),
+    // so against the unlinked, dampened score the ratio is 4 × 0.5 = 2.
+    expect(after!.risk_score).toBeCloseTo(before!.risk_score * 2, 0);
   });
 
   it("does not dampen framework-invoked entries (registered CLI command, Endpoint handler) as disconnected", () => {
