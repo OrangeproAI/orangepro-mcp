@@ -137,7 +137,8 @@ export function resolveImport(specifier: string, containingFile: string): Resolv
     ts.sys,
     scope.moduleResolutionCache
   );
-  const mod = result.resolvedModule;
+  // Test runners and bundlers accept what strict ES module rules refuse: no file extension, a folder's index.
+  const mod = result.resolvedModule ?? ts.resolveModuleName(specifier, containingFile, { ...scope.options, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler }, ts.sys).resolvedModule;
   if (!mod) {
     return { resolvedFileName: null, isExternal: false, resolved: false };
   }

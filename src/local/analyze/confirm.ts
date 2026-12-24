@@ -73,6 +73,11 @@ export function repoRootOf(anchor: string): string {
   return dir;
 }
 
+const SOURCE_EXTENSIONS: Record<string, ts.Extension> = {
+  ".ts": ts.Extension.Ts, ".tsx": ts.Extension.Tsx, ".mts": ts.Extension.Mts, ".cts": ts.Extension.Cts,
+  ".js": ts.Extension.Js, ".jsx": ts.Extension.Jsx, ".mjs": ts.Extension.Mjs, ".cjs": ts.Extension.Cjs
+};
+
 export function buildConfirmProgram(absFiles: string[], anchorFile: string): ConfirmProgram {
   const base = loadTsConfigFor(anchorFile).options;
   // Workspace-aware resolution: synthesize compilerOptions.paths from the
@@ -104,7 +109,22 @@ export function buildConfirmProgram(absFiles: string[], anchorFile: string): Con
     types: []
   };
   const rootNames = [...new Set(absFiles.map(norm))];
-  const program = ts.createProgram(rootNames, options);
+  const host = ts.createCompilerHost(options);
+  const cache = ts.createModuleResolutionCache(wsRoot, (x) => x, options);
+  const ws = workspacePackages(wsRoot);
+  host.resolveModuleNameLiterals = (literals, containingFile, redirected, opts, sf) =>
+    literals.map((l) => {
+      const mode = ts.getModeForUsageLocation(sf, l, opts);
+      const std = ts.resolveModuleName(l.text, containingFile, opts, host, cache, redirected, mode);
+      if (std.resolvedModule) return std;
+      // What the strict rules refuse, test runners and bundlers accept: the file's own nearest tsconfig, a
+      // missing file extension, a folder's index, a workspace package. Source files of the repository only.
+      const own = resolveImport(l.text, containingFile);
+      const f = own.resolved && !own.isExternal ? own.resolvedFileName : resolveSpecifier(l.text, containingFile, wsRoot, ws);
+      const ext = f && !/\.d\.[cm]?ts$/.test(f) ? SOURCE_EXTENSIONS[path.extname(f)] : undefined;
+      return f && ext ? { resolvedModule: { resolvedFileName: f, extension: ext, isExternalLibraryImport: false } } : std;
+    });
+  const program = ts.createProgram(rootNames, options, host);
   return { program, checker: program.getTypeChecker() };
 }
 
@@ -2507,12 +2527,18 @@ const EXT_TRIES = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", 
 const BUILT_DIRS = /\/(lib|dist|build|out)(\/|$)/;
 
 function tryFile(base: string): string | null {
-  for (const e of EXT_TRIES) if (_ex(base + e)) return base + e;
+  for (const e of EXT_TRIES) if (ts.sys.fileExists(base + e)) return base + e;
   return null;
 }
 
+/** A tsconfig file as TypeScript reads it: comments and trailing commas are allowed. */
 function readJsonSafe(p: string): Record<string, unknown> | null {
-  try { return JSON.parse(_rf(p, "utf8")) as Record<string, unknown>; } catch { return null; }
+  try {
+    const parsed = ts.parseConfigFileTextToJson(p, _rf(p, "utf8"));
+    return parsed.error || !parsed.config || typeof parsed.config !== "object" ? null : (parsed.config as Record<string, unknown>);
+  } catch {
+    return null;
+  }
 }
 
 /** Nearest tsconfig paths/baseUrl for a file, walking extends chains (depth-capped). */

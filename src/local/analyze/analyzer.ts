@@ -3227,7 +3227,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       const pairRoot = repoRootOf(root);
       const wsPkgs = workspacePackages(pairRoot);
       const relByAbs = new Map(resolveFiles.map((f) => [f.abs, f.rel]));
-      const IMPORT_SPEC_RE = /(?:import|export)[^'"\n]*from\s*['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
+      const IMPORT_SPEC_RE = /(?:import|export)\b[^'";]*?\bfrom\s*['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)/g;
       for (const tf of resolveFiles) {
         if (tf.role !== "test") continue;
         let srcTxt = "";
@@ -3307,7 +3307,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           candidates: scoped.candidates,
           symbolsByImpl: eligibleSymbolsByFile,
           existingSymIds: codeSymbolIds,
-          anchorFile: root,
+          anchorFile: path.join(root, "package.json"),
           shouldStop: heapGuard(heapFraction > 0 && heapFraction <= 1 ? heapFraction : 0.85)
         });
         const proofVerifiedAt = scanStartMs;
