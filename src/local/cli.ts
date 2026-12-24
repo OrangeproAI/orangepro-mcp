@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { MODEL_USE_ENV, MODEL_USE_OFF_LINE, MODEL_USE_QUESTION, MODEL_USE_QUESTION_SCOPE, needsModelUseQuestion, parseModelUseAnswer, rememberModelUse, rememberedModelUse } from "./modelUse.js";
 import { BUILD_HINT } from "./proofReach.js";
 import { modelUsageLine } from "./modelUsage.js";
 import { parseArgs, collectSetupCommands } from "./cliArgs.js";
@@ -161,6 +162,8 @@ Usage:
     # when nothing changed since the last run, reuses its reports at once (--fresh runs in full anyway)
   opro roast [path] [--limit 5] [--json]     # keyless: find passing tests whose targeted mutant still survives
   opro init
+  opro config model-use [allow|deny|ask]     # may OrangePro send code to your model provider? One answer for your user (~/.orangepro/config.json). A model on this machine needs no answer.
+    # --use-model / --no-model on any command answer for that run; so does --provider or --model; ORANGEPRO_MODEL_USE=allow|deny for CI and MCP clients
   opro setup                                 # interactive: choose a default model provider + model (saved locally)
   opro analyze [path] [--paths a.csv,b.md] [--include-markdown true|false] [--generate-coverage] [--coverage-timeout-ms 120000] [--ai-flows] [--no-coverage-html] [--json]
     # writes an offline behavior-coverage view to .orangepro/behavior-coverage.html by default; --ai-flows also stages/applies AI candidate flows when a BYOK key is configured
@@ -299,6 +302,9 @@ function installCliProgress(label: string): () => void {
   return () => setProgressReporter(null);
 }
 
+/** Commands that can send code to a model provider. */
+const MODEL_COMMANDS = new Set(["start", "roast", "generate", "draft-test", "ai-links", "ai-flows", "prove-loop"]);
+
 function bar(value: number): string {
   const filled = Math.round(value * 10);
   return "█".repeat(filled) + "░".repeat(10 - filled);
@@ -324,6 +330,14 @@ async function main(): Promise<number> {
   const cwd = process.cwd();
   // --static-only: read and draft, never run the repository's code. The variable carries it to every check and child.
   if (asBool(flags["static-only"], false)) process.env[STATIC_ONLY_ENV] = "1";
+  // Model use is opt-in. This command's own answer: --no-model, --use-model, or a provider or model named on it.
+  const namedProvider = typeof flags.provider === "string" && flags.provider !== "deterministic";
+  const commandModelUse = asBool(flags["no-model"], false)
+    ? "deny"
+    : asBool(flags["use-model"], false) || namedProvider || typeof flags.model === "string"
+      ? "allow"
+      : undefined;
+  if (commandModelUse) process.env[MODEL_USE_ENV] = commandModelUse;
 
   if (command === "help" || flags.help || flags.version) {
     if (flags.version) {
@@ -346,10 +360,31 @@ async function main(): Promise<number> {
   if (command === "start" || command === "roast" || command === "analyze" || command === "update" || command === "generate" || command === "record" || command === "prove" || command === "prove-loop" || command === "actions-run") {
     await preloadTreeSitter(treeSitterLanguages());
   }
+  // Ask once, in a terminal, before a command that can send code to a model provider; the answer is kept for the user.
+  if (MODEL_COMMANDS.has(command) && !json && !asBool(flags["no-ai"], false) && Boolean(process.stdin.isTTY) && needsModelUseQuestion(process.env, { provider: typeof flags.provider === "string" ? flags.provider : undefined })) {
+    out(MODEL_USE_QUESTION_SCOPE);
+    const yes = await confirmTTY(MODEL_USE_QUESTION);
+    rememberModelUse(yes ? "allow" : "deny");
+    out(yes ? "Model use is on; saved for your user (opro config model-use deny turns it off)." : MODEL_USE_OFF_LINE);
+  }
   // changed-targets reads Python files with the same grammar the analyzer used.
   if (command === "changed-targets") await preloadTreeSitter(["python"]);
 
   switch (command) {
+    case "config": {
+      const [key, value] = positionals;
+      if (key !== "model-use") throw new Error("opro config takes: model-use [allow|deny|ask]");
+      if (value === undefined) {
+        const remembered = rememberedModelUse();
+        out(remembered ? `model-use: ${remembered} (saved for your user)` : "model-use: ask (no answer saved; a run in a terminal asks once)");
+        return 0;
+      }
+      const answer = parseModelUseAnswer(value);
+      if (!answer && value !== "ask") throw new Error("opro config model-use takes allow, deny or ask");
+      rememberModelUse(answer);
+      out(answer ? `model-use: ${answer} (saved for your user)` : "model-use: ask (answer forgotten; the next run in a terminal asks)");
+      return 0;
+    }
     case "start": {
       const source = positionals[0] || ".";
       if (!json) printScopePreflight(summarizeCorpusScope(resolve(source)));

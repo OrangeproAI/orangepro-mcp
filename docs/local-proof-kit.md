@@ -121,6 +121,7 @@ Provider adapters, auto-detected in order **OpenAI-compatible → Ollama → Ant
 | Provider | Env |
 |---|---|
 | OpenAI-compatible | `OPENAI_API_KEY`, optional `OPENAI_BASE_URL`, `OPENAI_MODEL` |
+| Anthropic | `ANTHROPIC_API_KEY`, optional `ANTHROPIC_BASE_URL` (with or without `/v1`), `ANTHROPIC_MODEL` |
 | Ollama (local) | `OLLAMA_BASE_URL`, optional `OLLAMA_MODEL` |
 | Anthropic | `ANTHROPIC_API_KEY`, optional `ANTHROPIC_MODEL` |
 
@@ -129,6 +130,8 @@ instead (the BYOK contract never silently degrades to a non-model output). To ru
 offline, opt in explicitly with `--provider deterministic` (CLI) or
 `ORANGEPRO_ALLOW_DETERMINISTIC=1`, which uses a clearly-labeled deterministic stand-in.
 Static analysis, scoring, gaps, and pack export never need a model.
+
+**Model use is opt-in.** A key in your environment is not used until you say yes. The first run in a terminal that could send code to a provider asks once; the answer is kept for your user in `~/.orangepro/config.json` and covers every repository and every model feature (drafting, AI link and flow suggestions, the comparison judge). Change it with `opro config model-use allow|deny|ask`. For one run: `--use-model` or `--no-model`; naming `--provider` or `--model` on the command is a yes for that run. For CI and MCP clients: `ORANGEPRO_MODEL_USE=allow|deny` (in the shell, or the `env` block of the client's config); an MCP tool call can pass `use_model: true`. With no answer and no terminal, nothing is sent and one line says how to turn it on. A model on this machine (an endpoint at `localhost`, `127.x.x.x` or `::1`, such as a local Ollama) sends nothing off the machine and needs no answer. The answer is never read from the scanned repository.
 
 ### v5 batched generation (opt-in)
 

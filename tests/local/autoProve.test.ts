@@ -1,3 +1,4 @@
+import { MODEL_USE_OFF_LINE } from "../../src/local/modelUse.js";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { withBoundEcho } from "./support/boundEcho.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -47,7 +48,9 @@ import { loadGraph, workspacePaths } from "../../src/local/workspace.js";
 
 const TARGET = "sym:service.ts#createOrder";
 const clock = () => "2026-07-02T00:00:00Z";
-const KEY_ENV = { OPENAI_API_KEY: "sk-test-key" } as NodeJS.ProcessEnv;
+// A user with a key who has allowed model use (0.2.66: a key alone is not a yes).
+const KEY_ENV = { OPENAI_API_KEY: "sk-test-key", ORANGEPRO_MODEL_USE: "allow" } as NodeJS.ProcessEnv;
+const KEY_NO_ANSWER_ENV = { OPENAI_API_KEY: "sk-test-key" } as NodeJS.ProcessEnv;
 const NO_ENV = {} as NodeJS.ProcessEnv;
 
 const tempDirs: string[] = [];
@@ -225,6 +228,18 @@ describe("autoProve — key gate", () => {
     expect(gen).not.toHaveBeenCalled();
     expect(existsSync(generatedDir(W))).toBe(false);
     expect(opRtm(W, { format: "json" }).summary.proven).toBe(0);
+  });
+
+  it("a key with no answer: drafting never starts, and the reason says how to turn model use on (opt-in, M5)", async () => {
+    const W = makeWorkspace();
+    const gen = fakeGenerate([fakeTest()]);
+    const res = await autoProve(W, { autoLimit: 3 }, baseDeps(KEY_NO_ANSWER_ENV, { generate: gen }));
+    expect(gen).not.toHaveBeenCalled();
+    expect(res.reason).toContain(MODEL_USE_OFF_LINE);
+    expect(res.generated_files).toEqual([]);
+    const allowed = await autoProve(W, { autoLimit: 3, modelUse: "allow" }, baseDeps(KEY_NO_ANSWER_ENV, { generate: gen, dynamicProofRunner: proofRunner("non_killing") }));
+    expect(gen).toHaveBeenCalled();
+    expect(allowed.reason ?? "").not.toContain(MODEL_USE_OFF_LINE);
   });
 
   it("accepts explicit deterministic mode without a provider key", async () => {

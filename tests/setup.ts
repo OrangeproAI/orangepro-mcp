@@ -1,5 +1,11 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setImmediate } from "node:timers";
 import { afterEach } from "vitest";
+
+// The user's own settings (~/.orangepro/config.json, e.g. a saved model-use answer) never reach a test:
+// a test that wants them names its own file.
+process.env.ORANGEPRO_USER_CONFIG ??= join(tmpdir(), `opro-tests-no-user-config-${process.pid}.json`);
 
 // Vitest runs a file's tests back to back without giving Node's event loop a
 // turn, so a file of synchronous work (git, child processes) can hold it for a

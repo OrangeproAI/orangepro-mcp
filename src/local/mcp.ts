@@ -48,6 +48,11 @@ function asText(payload: unknown): ToolTextResponse {
  * that ignore `_meta` keep the existing result. The link carries no project data and
  * opens the hosted form only if the user chooses it; nothing is sent from here.
  */
+/** The MCP argument `use_model`: true allows, false keeps the call local, absent leaves it to the other answers. */
+function modelUseOf(value: boolean | undefined): "allow" | "deny" | undefined {
+  return value === true ? "allow" : value === false ? "deny" : undefined;
+}
+
 export const FEEDBACK_META_KEY = "ai.orangepro/feedback_url";
 
 function withFeedback(response: ToolTextResponse, url: string | null): ToolTextResponse {
@@ -102,7 +107,7 @@ export function createLocalServer(): McpServer {
     {
       title: "Start OrangePro",
       description:
-        "One-command local run on a checkout, after merge and before release: analyze sources, auto-apply weak AI candidate links and candidate flows when a real BYOK provider is configured, write behavior-coverage.html (detailed report), short_behavior-coverage.html (summary), tests.csv + rtm.md, summarize changed/gap targets, and return agent next actions. When nothing changed since the last run it returns at once with unchanged_since and reuses the reports (fresh=true forces a full run). AI lanes stay separate and never affect Proven coverage. Optional base_ref summarizes what changed versus that git ref; it is not a pull-request or release gate.",
+        "One-command local run on a checkout, after merge and before release: analyze sources, auto-apply weak AI candidate links and candidate flows when a BYOK provider is configured and model use is allowed (use_model, ORANGEPRO_MODEL_USE, the user's saved answer, or a model on this machine), write behavior-coverage.html (detailed report), short_behavior-coverage.html (summary), tests.csv + rtm.md, summarize changed/gap targets, and return agent next actions. When nothing changed since the last run it returns at once with unchanged_since and reuses the reports (fresh=true forces a full run). AI lanes stay separate and never affect Proven coverage. Optional base_ref summarizes what changed versus that git ref; it is not a pull-request or release gate.",
       inputSchema: {
         ...Workspace,
         source: z.string().optional().describe("Source path to analyze. Defaults to workspace."),
@@ -114,6 +119,7 @@ export function createLocalServer(): McpServer {
         no_ai_flows: z.boolean().optional().describe("Disable automatic AI candidate-flow discovery while keeping weak AI links enabled."),
         ai_all: z.boolean().optional().describe("Run AI weak-linking over all deterministic behavior nodes instead of gaps-only."),
         provider: z.enum(["openai", "ollama", "anthropic"]).optional().describe("BYOK provider override for the AI passes."),
+        use_model: z.boolean().optional().describe("Model use is opt-in: true lets this call send code to the configured model provider, false keeps it local. Without it, the user's saved answer, ORANGEPRO_MODEL_USE in this server's env, or a model on this machine decides; otherwise nothing is sent."),
         model: z.string().optional().describe("Model name override."),
         prompt_version: z.enum(["v2", "v5"]).optional().describe("Opt-in generation strategy for the auto-prove generation lane. Default v2/deterministic; v5 uses batched two-phase generation. The prove/mint gate is unchanged either way."),
         fresh: z.boolean().optional().describe("Run in full even when nothing changed since the last run. By default an unchanged repository returns at once with unchanged_since and the reports of the last run.")
@@ -135,6 +141,7 @@ export function createLocalServer(): McpServer {
             aiAll: input.ai_all,
             aiFlows: !input.no_ai_flows,
             provider: input.provider,
+            modelUse: modelUseOf(input.use_model),
             model: input.model,
             promptVersion: input.prompt_version
           })
@@ -157,6 +164,7 @@ export function createLocalServer(): McpServer {
         include_markdown: z.boolean().optional().describe("Enrich requirements-like Markdown docs. Default true."),
         ai_flows: z.boolean().optional().describe("Generate and apply AI-suggested candidate flows after analyze, then refresh the behavior report. Requires a BYOK provider; skips without failing analyze if none is configured."),
         provider: z.enum(["openai", "ollama", "anthropic"]).optional().describe("BYOK provider override for ai_flows."),
+        use_model: z.boolean().optional().describe("Model use is opt-in: true lets this call send code to the configured model provider, false keeps it local. Without it, the user's saved answer, ORANGEPRO_MODEL_USE in this server's env, or a model on this machine decides; otherwise nothing is sent."),
         model: z.string().optional().describe("Model name override for ai_flows."),
         mode: z.enum(["metadata_only"]).optional().describe("Persistence privacy mode. Only metadata_only is supported."),
         include_source_snippets: z.boolean().optional().describe("Deferred: source snippets are never persisted in the first slice.")
@@ -169,7 +177,7 @@ export function createLocalServer(): McpServer {
         const analyze = opAnalyze(workspace, { paths: input.paths, includeMarkdown: input.include_markdown });
         if (!input.ai_flows) return asText(analyze);
         try {
-          const generated = await opAiFlows(workspace, { provider: input.provider, model: input.model });
+          const generated = await opAiFlows(workspace, { provider: input.provider, model: input.model, modelUse: modelUseOf(input.use_model) });
           const applied = await opAiFlows(workspace, { apply: true });
           return asText({ ...analyze, ai_flows: { status: "applied", generate: generated, apply: applied } });
         } catch (error) {
@@ -536,6 +544,7 @@ export function createLocalServer(): McpServer {
         apply: z.boolean().optional().describe("Apply staged links into candidate_edges. Default false stages links only."),
         all: z.boolean().optional().describe("Link across all behavior nodes instead of the default gaps-only scope."),
         provider: z.enum(["openai", "ollama", "anthropic"]).optional().describe("BYOK provider override."),
+        use_model: z.boolean().optional().describe("Model use is opt-in: true lets this call send code to the configured model provider, false keeps it local. Without it, the user's saved answer, ORANGEPRO_MODEL_USE in this server's env, or a model on this machine decides; otherwise nothing is sent."),
         model: z.string().optional().describe("Model name override."),
         max_behaviors: z.number().int().positive().optional().describe("Maximum behavior targets to process in this AI linking run."),
         symbols_per_behavior: z.number().int().positive().optional().describe("Deterministic CodeSymbol shortlist size per behavior."),
@@ -550,6 +559,7 @@ export function createLocalServer(): McpServer {
             apply: input.apply,
             all: input.all,
             provider: input.provider,
+            modelUse: modelUseOf(input.use_model),
             model: input.model,
             maxBehaviors: input.max_behaviors,
             symbolsPerBehavior: input.symbols_per_behavior,
@@ -572,6 +582,7 @@ export function createLocalServer(): McpServer {
         ...Workspace,
         apply: z.boolean().optional().describe("Apply staged flows into analysis.candidate_flows. Default false stages flows only."),
         provider: z.enum(["openai", "ollama", "anthropic"]).optional().describe("BYOK provider override."),
+        use_model: z.boolean().optional().describe("Model use is opt-in: true lets this call send code to the configured model provider, false keeps it local. Without it, the user's saved answer, ORANGEPRO_MODEL_USE in this server's env, or a model on this machine decides; otherwise nothing is sent."),
         model: z.string().optional().describe("Model name override.")
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true }
@@ -582,6 +593,7 @@ export function createLocalServer(): McpServer {
           await opAiFlows(root(input.workspace), {
             apply: input.apply,
             provider: input.provider,
+            modelUse: modelUseOf(input.use_model),
             model: input.model
           })
         );
@@ -607,6 +619,7 @@ export function createLocalServer(): McpServer {
           .enum(["openai", "ollama", "anthropic", "deterministic"])
           .optional()
           .describe("BYOK provider override (auto-detected from env if omitted). Use 'deterministic' for an offline stand-in; without any provider configured, generation returns setup guidance instead of degrading."),
+        use_model: z.boolean().optional().describe("Model use is opt-in: true lets this call send code to the configured model provider, false keeps it local. Without it, the user's saved answer, ORANGEPRO_MODEL_USE in this server's env, or a model on this machine decides; otherwise nothing is sent."),
         model: z.string().optional().describe("Model name override."),
         prompt_version: z
           .enum(["v2", "v5"])
@@ -642,6 +655,7 @@ export function createLocalServer(): McpServer {
             framework: input.framework,
             limit: input.limit,
             provider: input.provider,
+            modelUse: modelUseOf(input.use_model),
             model: input.model,
             prompt_version: input.prompt_version
           });
@@ -652,6 +666,7 @@ export function createLocalServer(): McpServer {
           framework: input.framework,
           limit: input.limit,
           provider: input.provider,
+          modelUse: modelUseOf(input.use_model),
           model: input.model,
           prompt_version: input.prompt_version
         });

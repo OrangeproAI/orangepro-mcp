@@ -316,7 +316,7 @@ Optional. Put it in `.orangepro/config.json` in the repository, or in `~/.orange
 - **Install the repository's dependencies first** (`npm ci`, `uv sync`, `go mod download`, `mvn -q install`, …). Proof runs your own tests in an isolated copy and needs them to pass there.
 - **What's read:** source and test files, skipping anything in `.gitignore` or `.orangeproignore` (when `opro` runs in one folder and scans another, the running folder's `.orangeproignore` applies too) (negations with `!` aren't supported), the usual build and dependency folders (`node_modules`, `vendor`, `dist`, `build`, `target`, `coverage`, `.venv`, …), files over 1 MB, and generated code (files marked `Code generated … DO NOT EDIT`). Up to 100,000 files; `ORANGEPRO_MAX_FILES` lowers that and `ORANGEPRO_MAX_ANALYZE_MS` sets a time limit for the scan.
 - **Test drafting** covers the 20 highest-priority functions, two tests each, in the order the worklist shows, and the reports show those 20. Drafts are kept until the function's code changes.
-- **What counts as "nothing changed"** for reusing a run: the commit, every modified or untracked file that git doesn't ignore, OrangePro's settings and ignore files, coverage files, the proof ledger, the `start` options, whether a model key is set, and the analysis version. A run whose test drafting failed on a provider error (out of credits, rate limit) runs again in full.
+- **What counts as "nothing changed"** for reusing a run: the commit, every modified or untracked file that git doesn't ignore, OrangePro's settings and ignore files, coverage files, the proof ledger, the `start` options, whether model use is allowed, and the analysis version. A run whose test drafting failed on a provider error (out of credits, rate limit) runs again in full.
 - **The CSV column mapping follows each tool's CSV importer** (see [Importing tests.csv](#reference)). Check the import preview the first time.
 
 ---
@@ -417,10 +417,12 @@ Run your own unit and integration coverage first, then `opro start`. OrangePro i
 | Provider | Environment variable |
 |----------|---------------------|
 | OpenAI-compatible | `OPENAI_API_KEY` (optional: `OPENAI_BASE_URL`, `OPENAI_MODEL`) |
-| Anthropic | `ANTHROPIC_API_KEY` (optional: `ANTHROPIC_MODEL`) |
+| Anthropic | `ANTHROPIC_API_KEY` (optional: `ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`, with or without `/v1`) |
 | Ollama (local, no key) | `OLLAMA_BASE_URL` (optional: `OLLAMA_MODEL`) |
 
 Auto-detect order: OpenAI → Ollama → Anthropic. Override with `--provider` and `--model`, or run `opro setup`.
+
+**Model use is opt-in.** A key in your environment is not used until you say yes. The first run in a terminal that could send code to a provider asks once; the answer is kept for your user in `~/.orangepro/config.json` and covers every repository and every model feature (drafting, AI link and flow suggestions, the comparison judge). Change it with `opro config model-use allow|deny|ask`. For one run: `--use-model` or `--no-model`; naming `--provider` or `--model` on the command is a yes for that run. For CI and MCP clients: `ORANGEPRO_MODEL_USE=allow|deny` (in the shell, or the `env` block of the client's config); an MCP tool call can pass `use_model: true`. With no answer and no terminal, nothing is sent and one line says how to turn it on. A model on this machine (an endpoint at `localhost`, `127.x.x.x` or `::1`, such as a local Ollama) sends nothing off the machine and needs no answer. The answer is never read from the scanned repository.
 - **Model output never changes an evidence tier.** Only the mutation proof can mark a behavior Proven.
 - **Generated tests land in `orangepro_generated/`** with the files and existing tests they're grounded on, and where and how to run them.
 - **Drafts whose code fails the compile check are kept as plans** ("Plan only"), with the reason named. Without a key, each of the top 20 shows two empty slots with a prompt you can copy into your coding agent.
