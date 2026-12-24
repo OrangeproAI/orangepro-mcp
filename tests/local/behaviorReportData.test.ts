@@ -1035,6 +1035,10 @@ describe("report fixes: every count names what it counts and the numbers reconci
     const model = await reportModelOf(g);
     expect(model.counts.testFilesHttp).toBe(1);
     expect(renderSummaryReport(model)).toContain(`1 of ${model.counts.testFiles} test files send HTTP requests; the map doesn&rsquo;t trace those calls.`);
+    // SC-02: a file whose requests were traced to a route is no longer counted as untraced.
+    const sym = g.nodes.find((node) => node.kind === "CodeSymbol")!;
+    g.edges.push({ ...(g.edges.find((e) => e.relationship_type === "COVERS") ?? g.edges[0]!), from_external_id: first.external_id, to_external_id: sym.external_id, relationship_type: "COVERS", properties: { route_link: { method: "GET", path: "/x", via: "fixture client", site: "t.py:1" } } });
+    expect((await reportModelOf(g)).counts.testFilesHttp).toBe(0);
   });
 
   it("item 12: test files that call a counted function, and those that call none, add up and agree everywhere", async () => {

@@ -174,8 +174,8 @@ A successful `orangepro_prove` sets the oracle field `proven` to true and writes
 
 **What OrangePro doesn't count, so linked numbers are a floor, not a coverage percentage:**
 - tests that only assert on mocks;
-- calls made over HTTP or from end-to-end suites, apart from one case: a supertest request to an Express app the test imports is linked to the function its route runs (below);
-- in Python, objects that reach a test only through a fixture;
+- calls made over HTTP or from end-to-end suites, apart from two cases: a supertest request to an Express app the test imports, and a Python test client built over the repository's own app, are linked to the function the route runs (below);
+- in Python, objects that reach a test only through a fixture, apart from the HTTP test client of a Python route link (below);
 - in JavaScript and TypeScript, calls on an object a test gets from a fixture (for example Playwright's `test.extend`), and calls to an inherited method, which are not linked to the class that defines it.
 
 Check the tests before writing new ones for a flagged path.
@@ -304,6 +304,7 @@ Optional. Put it in `.orangepro/config.json` in the repository, or in `~/.orange
 - **Java proof** needs Maven (Surefire) and JUnit 5. Gradle and JUnit 4 projects are mapped and linked, but not proven yet.
 - **Not traced yet,** so tested code can show as Unconfirmed: calls through Go test-suite methods and helper constructors, dependency injection that is wired at runtime, reflection, and calls made over HTTP or RPC.
 - **Route links (JavaScript and TypeScript, Express):** a supertest request (`request(app).get('/users/1')`) to an app the test imports from the repository links the test to the function the matching route runs. A named handler links to itself. An inline handler links to the counted functions it calls directly, one call deep. Exactly one route must match. The row says how the link was made ("reaches it via route GET /users/:id (app.js:12)"). It is a link, not proof. Routes and mounts built at run time, apps a test builds itself, and other HTTP clients are not linked; Run details counts them.
+- **Route links (Python):** a request through a test client built over the repository's own application (`client.get("/agents")`, where `client` is a pytest fixture, from a `conftest.py` or the test module, or a client the test builds, such as `TestClient(app)` or `AsyncClient(transport=ASGITransport(app=app))`) links the test to the function the matching route runs. Routes are read by their decorator shape (`@router.get(path)`, `@bp.route(path, methods=[…])`), with router prefixes and `include_router` / `register_blueprint` / `mount` prefixes joined. The client is traced to the app through fixtures and imports, never matched by path alone. Exactly one route must match. It is a link, not proof. Prefixes or paths computed at run time, apps built by a factory, and clients passed to helper functions are not linked, and an app with a route OrangePro can't read links nothing that route could answer; Run details counts them.
 - **Links through what a library hands out (JavaScript and TypeScript):** a call through a package's re-export file links to the function it re-exports. A call on a value from a function that copies a module's exported object onto what it returns links to that object's method, and the row says how ("via app = createApplication() (members of lib/application.js)"). A call on a handler's parameter, matched to an exported object of the same name, is **Unconfirmed**: the step in between runs in code the map does not read.
 
 ---

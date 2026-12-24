@@ -70,6 +70,7 @@ import { ResolverCache } from "../resolve/resolverCache.js";
 import { confirmationPartialLine } from "../score/coverage.js";
 import { heapGuard, repoRootOf, resolveSpecifier, workspacePackages, runConfirmer, type ConfirmCandidate } from "./confirm.js";
 import { computeRouteLinks, type RouteLinkCounts } from "./routeLinks.js";
+import { computePythonRouteLinks } from "./pyRouteLinks.js";
 import { reexportSpecifiers } from "./reexports.js";
 import { computeReceiverLinks, RECEIVER_CANDIDATE_REASON_PREFIX, type ReceiverCounts } from "./receiverTyping.js";
 
@@ -821,6 +822,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
   const testFileStems: Array<{ relPath: string; stem: string; dir: string }> = [];
   // TS/JS test+code files fed to the import-graph resolver (Gate 1).
   const resolveFiles: Array<{ abs: string; rel: string; role: "test" | "source" }> = [];
+  const pyRouteFiles: Array<{ abs: string; rel: string; role: "test" | "source" }> = [];
   // Emitted CodeSymbol names per file — the call graph resolves callers/callees
   // ONLY to symbols that actually became nodes (the "known symbol" invariant).
   const symbolsByFile = new Map<string, Set<string>>();
@@ -1063,6 +1065,9 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
 
     if ((role === "test" || role === "code") && (language === "typescript" || language === "javascript")) {
       resolveFiles.push({ abs: file.absPath, rel: file.relPath, role: role === "test" ? "test" : "source" });
+    }
+    if ((role === "test" || role === "code") && language === "python") {
+      pyRouteFiles.push({ abs: file.absPath, rel: file.relPath, role: role === "test" ? "test" : "source" });
     }
     if (role === "test") {
       testFiles++;
@@ -3424,6 +3429,56 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       warnings.push(`Route linking skipped: ${msg.slice(0, 160)}.`);
+    }
+  }
+  // ---- Python route links (SC-02): a test that sends a request through an HTTP test client built over the
+  // repository's own application links to the route's handler. The client is traced (fixtures, imports,
+  // wrappers), never matched by path alone. Linked evidence, never proof.
+  if (readContent && eligibleSymbolsByFile.size > 0 && pyRouteFiles.some((f) => f.role === "test")) {
+    try {
+      const counted = new Set<string>();
+      for (const [rel, names] of eligibleSymbolsByFile) for (const name of names) counted.add(`sym:${rel}#${name}`);
+      const absByRel = new Map(pyRouteFiles.map((f) => [f.rel, f.abs]));
+      const result = computePythonRouteLinks({
+        files: pyRouteFiles.map((f) => ({ rel: f.rel, role: f.role })),
+        symbols: counted,
+        read: (rel) => {
+          const abs = absByRel.get(rel);
+          if (!abs) return null;
+          try {
+            return readFileSync(abs, "utf8");
+          } catch {
+            return null;
+          }
+        }
+      });
+      const hardPairs = new Set(
+        edges.filter((e) => e.evidence_strength === "hard" && e.relationship_type === "TESTED_BY").map((e) => `${e.to_external_id}|${e.from_external_id}`)
+      );
+      let added = 0;
+      for (const link of result.links) {
+        const testId = `test:${link.testRel}`;
+        if (hardPairs.has(`${testId}|${link.symId}`)) continue;
+        hardPairs.add(`${testId}|${link.symId}`);
+        added++;
+        edges.push(
+          ...makeProofEdges({
+            testRel: link.testRel,
+            symId: link.symId,
+            provenance: prov(link.testRel, hashString(`${link.symId}:route:${link.method} ${link.path}`)),
+            lastVerified: scanStartMs,
+            properties: { route_link: { method: link.method, path: link.path, via: link.via, site: link.site } }
+          })
+        );
+      }
+      if (result.counts.routes > 0 || result.counts.requests > 0) {
+        const c = { ...result.counts, links: added };
+        if (!routeLinkCounts) routeLinkCounts = c;
+        else for (const k of Object.keys(c) as Array<keyof RouteLinkCounts>) routeLinkCounts[k] += c[k];
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`Python route linking skipped: ${msg.slice(0, 160)}.`);
     }
   }
   // ---- Receiver typing (J4): calls through a re-export file and members of a value a factory built from
