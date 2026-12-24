@@ -58,11 +58,13 @@ export interface StandIn {
   web: { path: string; commit: string };
   profile: Record<string, any>;
   profileBytes(): Buffer;
+  /** Extra files of the service repository (a target in another language), also present in its published image. */
+  extraServiceFiles: string[];
 }
 
-export function makeStandIn(): StandIn {
+export function makeStandIn(extra: Record<string, string> = {}): StandIn {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "opro-system-")));
-  const service = makeRepo(root, "svc-pay", { "charge.js": CHARGE_JS, "index.js": 'require("./charge.js");\n', "package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/x": { resolved: "https://registry.test/x.tgz", integrity: "sha512-abc" } } }), Dockerfile: `FROM registry.test/node@${DIGEST("e")}\nCOPY . .\nRUN npm ci\n` });
+  const service = makeRepo(root, "svc-pay", { ...extra, "charge.js": CHARGE_JS, "index.js": 'require("./charge.js");\n', "package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/x": { resolved: "https://registry.test/x.tgz", integrity: "sha512-abc" } } }), Dockerfile: `FROM registry.test/node@${DIGEST("e")}\nCOPY . .\nRUN npm ci\n` });
   const web = makeRepo(root, "svc-web", { "pages/api/checkout.ts": "export default function handler() {}\n", "pages/api/cart.ts": "export default function handler() {}\n" });
   const tests = makeRepo(root, "system-tests", {
     "compose.yaml": "services: {}\n",
@@ -81,7 +83,7 @@ export function makeStandIn(): StandIn {
     ties: [{ service: "e2e", repository: "system-tests", repository_path: "cypress", image_path: "/app/cypress" }],
     limits: { stage_deadline_seconds: 60, session_deadline_seconds: 600 }
   };
-  return { root, service, tests, web, profile, profileBytes: () => Buffer.from(JSON.stringify(profile)) };
+  return { root, service, tests, web, profile, profileBytes: () => Buffer.from(JSON.stringify(profile)), extraServiceFiles: Object.keys(extra) };
 }
 
 export function junit(tests: Array<{ suite: string; name: string; failure?: { type: string; message: string } }>, file = "cypress/e2e/checkout.cy.js"): string {
@@ -98,6 +100,8 @@ export interface World {
   healthy(run: string): boolean;
   /** Whether the service loads the marked file and can write its marker. */
   markerWorks: boolean;
+  /** When given, decides per run (original_1, original_2, fault) instead of `markerWorks`. */
+  markerWorksIn?: (run: string) => boolean;
   leftovers: string[];
   /** Extra mounts Docker reports for the outer container. */
   extraMounts: Array<Record<string, unknown>>;
@@ -122,7 +126,8 @@ type OuterNetwork = "none" | "bridge";
 export function makeWorld(standIn: StandIn, over: Partial<World> = {}): World {
   const imageFiles = new Map<string, string>([
     [`${SERVICE_IMAGE}:/usr/src/app/charge.js`, join(standIn.service.path, "charge.js")],
-    [`${TESTS_IMAGE}:/app/cypress`, join(standIn.tests.path, "cypress")]
+    [`${TESTS_IMAGE}:/app/cypress`, join(standIn.tests.path, "cypress")],
+    ...standIn.extraServiceFiles.map((file): [string, string] => [`${SERVICE_IMAGE}:/usr/src/app/${file}`, join(standIn.service.path, file)])
   ]);
   return {
     store: new Set([SERVICE_IMAGE, WEB_IMAGE, TESTS_IMAGE]),
@@ -245,7 +250,7 @@ export function fakeHost(world: World): SystemHost & { request: OuterRequest | n
           world.upCalls++;
           if (world.upCalls <= world.upFailures) return fail("dependency failed to start: container web is unhealthy");
           deployed = { run, tag: override!.services.pay!.image };
-          if (world.markerWorks) writeFileSync(join(request!.runDir, "runs", run, "mark", "loaded"), "");
+          if (world.markerWorksIn ? world.markerWorksIn(run) : world.markerWorks) writeFileSync(join(request!.runDir, "runs", run, "mark", "loaded"), "");
           return ok();
         }
         if (a.includes("ps") && a.includes("-q")) return ok(a[a.length - 1] === "pay" ? "cid-target\n" : "0123456789ab\n");
@@ -257,7 +262,7 @@ export function fakeHost(world: World): SystemHost & { request: OuterRequest | n
           const faulted = !tags.get(deployed!.tag)!.file.equals(tags.get([...tags.keys()].find((tag) => tag.endsWith("-original"))!)!.file);
           const result = world.testRun({ run, faulted, args: a.slice(a.indexOf("e2e") + 1) });
           result.documents.forEach((xml, i) => writeFileSync(join(request!.runDir, "runs", run, "tests", `junit-${i}.xml`), xml));
-          if (result.functionRuns && world.markerWorks) writeFileSync(join(request!.runDir, "runs", run, "mark", "ran"), "");
+          if (result.functionRuns && (world.markerWorksIn ? world.markerWorksIn(run) : world.markerWorks)) writeFileSync(join(request!.runDir, "runs", run, "mark", "ran"), "");
           return result.timedOut ? { exitCode: null, timedOut: true, stdout: "", stderr: "", durationMs: 1 } : ok();
         }
         return ok();

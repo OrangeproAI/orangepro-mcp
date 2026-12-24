@@ -200,6 +200,7 @@ Usage:
     # outer container that runs its own Docker daemon, runs the system's own tests on the original twice and on the fault once, and
     # prints caught / ran but missed / not exercised / can't tell; the outer container mounts only the run folder (never the host's
     # Docker socket) and has no network while the system or its tests run; nothing is pulled without --allow-pull;
+    # the function may be JavaScript, TypeScript or Python; a Python function takes --fault-edit (the built-in operators are JavaScript's);
     # writes .orangepro/system-runs/<run-id>/ (the result field decides; the exit code is 0 for every result)
   opro install-github-action [path] --profile-from <folder> [--base <branch>] [--opro-version <x.y.z> --build <sha256>] [--deliver draft-pr] [--dry-run | --yes] [--json]
   opro install-github-action [path] --uninstall [--yes] [--json]
@@ -370,6 +371,8 @@ async function main(): Promise<number> {
   }
   // changed-targets reads Python files with the same grammar the analyzer used.
   if (command === "changed-targets") await preloadTreeSitter(["python"]);
+  // A Python target of system-probe is read with the same grammar; a JavaScript target needs none.
+  if (command === "system-probe" && /\.py$/i.test(String(flags.file ?? ""))) await preloadTreeSitter(["python"]);
 
   switch (command) {
     case "config": {
