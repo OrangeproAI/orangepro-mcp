@@ -31,7 +31,7 @@ import { extractSymbolsWithMeta, extractTestNames, MAX_SYMBOLS_PER_FILE, type Ex
 import { extractTreeSitterStructure, extractTreeSitterSymbols, treeSitterReady, treeSitterStatus, type TreeSitterStructure } from "./treeSitter/engine.js";
 import { isTreeSitterLanguage } from "./treeSitter/languages.js";
 import { conventionSibling, isConventionLanguage } from "./linkage/conventions.js";
-import { isBoilerplateSymbol, BOILERPLATE_REASON, DOCUMENTED_PRIVATE_REASON, NOT_EXPORTED_REASON, TRIVIAL_BODY_REASON } from "./boilerplate.js";
+import { isBoilerplateSymbol, BOILERPLATE_REASON, DATA_ONLY_CLASS_REASON, DOCUMENTED_PRIVATE_REASON, NOT_EXPORTED_REASON, TRIVIAL_BODY_REASON } from "./boilerplate.js";
 import { entryFileReexports } from "./entryReexports.js";
 import type { NotSupportedEntry } from "./exportShapes.js";
 import { extractCalls, type RawCall } from "./callGraph.js";
@@ -1425,13 +1425,15 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           const { isDts, isInfra, isGeneratedSymbol, isBoilerplate, callableBehaviorCandidate, surfaceExclusionReason, cliFramework } = base;
           const gate = exportGate.get(sym.name);
           const gateReasons = gate && !gate.counted ? gate.reasons : [];
-          const cliDenominatorOverride = base.cliDenominatorOverride && gateReasons.length === 0;
-          const surfaceReason = gate ? (gate.counted ? gate.surfaceReason : null) : base.surfaceReason;
-          const publicApiEntry = gate ? gate.counted && gate.publicApiEntry : base.publicApiEntry;
-          const eligible = gate ? gate.counted : base.eligible;
-          const countedByReach = gate?.counted === true && gate.libraryReach;
+          // SC-04: a Python class whose body only declares data decides nothing; it stays in the graph, uncounted.
+          const dataOnlyClass = sym.symbol_kind === "class" && sym.seen_by !== "local_helper" && treeStructure?.pythonDataOnlyClasses?.includes(sym.name) === true;
+          const cliDenominatorOverride = !dataOnlyClass && base.cliDenominatorOverride && gateReasons.length === 0;
+          const surfaceReason = dataOnlyClass ? null : gate ? (gate.counted ? gate.surfaceReason : null) : base.surfaceReason;
+          const publicApiEntry = !dataOnlyClass && (gate ? gate.counted && gate.publicApiEntry : base.publicApiEntry);
+          const eligible = !dataOnlyClass && (gate ? gate.counted : base.eligible);
+          const countedByReach = !dataOnlyClass && gate?.counted === true && gate.libraryReach;
           const behaviorSurfaceExcluded = callableBehaviorCandidate && surfaceExclusionReason !== null && !cliDenominatorOverride && !countedByReach;
-          const notEntryPointAdjacent = callableBehaviorCandidate && !eligible && !behaviorSurfaceExcluded;
+          const notEntryPointAdjacent = callableBehaviorCandidate && !eligible && !behaviorSurfaceExcluded && !dataOnlyClass;
           const rankingExclusion = builtInRankExclusion(file.relPath) ?? importExclusion;
           const pythonRankingExclusion = treeStructure?.pythonRankingExclusions?.find((candidate) => candidate.symbol === sym.name);
           if (sym.seen_by !== "local_helper" && (isBoilerplate || gateReasons[0] === "trivial_body")) excludedBoilerplate++;
@@ -1466,6 +1468,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                 ...(behaviorSurfaceExcluded ? { denominator_reason_code: "infra_behavior_surface" } : {}),
                 ...(notEntryPointAdjacent ? { denominator_reason_code: "not_entry_point_adjacent" } : {}),
                 ...(gateReasons.length > 0 ? { denominator_reason_code: gateReasons[0], not_counted_because: gateReasons } : {}),
+                ...(dataOnlyClass ? { denominator_reason_code: "data_only_class" } : {}),
                 ...(pythonRankingExclusion
                   ? {
                       ranking_exclusion_code:
@@ -1500,6 +1503,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                   ? GENERATED_CODE_REASON
                   : isBoilerplate
                   ? BOILERPLATE_REASON
+                  : dataOnlyClass
+                  ? DATA_ONLY_CLASS_REASON
                   : gateReasons[0] === "documented_private"
                   ? DOCUMENTED_PRIVATE_REASON
                   : gateReasons[0] === "trivial_body"

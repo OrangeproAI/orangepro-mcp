@@ -292,6 +292,15 @@ Anything that computes, compares or decides counts; when it is unclear, it count
 is not counted stays in the graph with `denominator_reason_code` `trivial_body` or
 `documented_private`. Functions that were already counted are never re-judged.
 
+**A Python class that only declares data is not counted.** This covers a module-level class
+whose body holds only a docstring, `pass` or `...`, annotations, and names bound to literal values
+(numbers, strings, booleans, `None`, and tuples, lists or sets of them), and whose only decorator,
+if it has one, is the standard `dataclass`. Exceptions that only set a code, enums and plain data
+models are of this kind: they decide nothing. Such a class stays in the graph with
+`denominator_reason_code` `data_only_class`. The rule reads the body, not the base class, and it
+applies to classes counted before as well. A method, a nested class, a name bound to a call or any
+other expression, or another decorator keeps the class counted.
+
 A private app (`"private": true`) has no entry file, so it is read from where its router
 starts. Under a folder named `app`, `pages` or `routes` (at the package root or under `src/`),
 a file that default-exports a function or class, or exports an HTTP method handler (`GET`,

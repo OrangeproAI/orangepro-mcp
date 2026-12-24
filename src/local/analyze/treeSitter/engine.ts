@@ -208,6 +208,8 @@ export interface TreeSitterStructure {
   pythonDependencies?: TreeSitterPythonDependency[];
   /** Exact AST-only declaration/initializer ranking exclusions. */
   pythonRankingExclusions?: TreeSitterPythonRankingExclusion[];
+  /** SC-04: module-level classes whose body only declares data; the analyzer leaves them uncounted. */
+  pythonDataOnlyClasses?: string[];
   /** Exact forwarding shapes; analyzer later proves the import is out-of-repo. */
   pythonThinDelegates?: TreeSitterPythonThinDelegate[];
   /** Non-call, direct module.attribute reads only; scorer consumes exact targets. */
@@ -3049,6 +3051,123 @@ function pythonFieldOnlyBody(classNode: Node): boolean {
   });
 }
 
+/** A literal value: a number, plain string (no f-string interpolation), boolean or `None` (a number may carry a sign),
+ *  or a tuple, list or set of literal values. */
+function pythonLiteralValue(node: Node | null): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case "string": case "concatenated_string":
+      // An f-string's {interpolation} runs code when the class is created.
+      return node.descendantsOfType("interpolation").length === 0;
+    case "integer": case "float": case "true": case "false": case "none": case "ellipsis":
+      return true;
+    case "unary_operator": {
+      const operand = node.childForFieldName("argument");
+      return Boolean(operand && (operand.type === "integer" || operand.type === "float"));
+    }
+    case "tuple": case "list": case "set": case "parenthesized_expression":
+      return namedChildren(node).every((child) => child.type === "comment" || pythonLiteralValue(child));
+    default:
+      return false;
+  }
+}
+
+/** Node types that run code wherever they appear in an expression evaluated when the class is created. */
+const PYTHON_RUNS_CODE = ["call", "lambda", "named_expression", "await", "list_comprehension", "set_comprehension", "dictionary_comprehension", "generator_expression", "interpolation"];
+
+/** An annotation that only names types: no call, lambda, walrus, await, comprehension or f-string interpolation. */
+function pythonPlainAnnotation(node: Node | null): boolean {
+  if (!node) return false;
+  return PYTHON_RUNS_CODE.every((type) => node.type !== type && node.descendantsOfType(type).length === 0);
+}
+
+/** A base class written as a dotted name, or a subscript of dotted names (`Generic[T]`), with nothing that runs code. */
+function pythonPlainBase(node: Node): boolean {
+  if (node.type === "comment") return true;
+  if (node.type === "identifier" || node.type === "attribute") return pythonDottedName(node) !== null;
+  if (node.type === "subscript") return pythonPlainAnnotation(node) && pythonDottedName(node.childForFieldName("value") ?? node) !== null;
+  return false;
+}
+
+/** The standard library's `dataclass`, bare or called with keyword arguments whose values are literals. */
+function pythonPlainStdlibDataclass(decorator: Node, bindings: Map<string, PythonImportOrigin>): boolean {
+  const expression = namedChildren(decorator)[0] ?? null;
+  if (!expression) return false;
+  const callee = expression.type === "call" ? expression.childForFieldName("function") : expression;
+  if (!callee || !pythonBaseIsStdlib(callee, bindings, "dataclasses", new Set(["dataclass"]))) return false;
+  if (expression.type !== "call") return true;
+  const args = expression.childForFieldName("arguments");
+  return namedChildren(args ?? expression).every((arg) =>
+    arg.type === "comment" || (arg.type === "keyword_argument" && pythonLiteralValue(arg.childForFieldName("value"))));
+}
+
+/** Names bound more than once at module level (classes, functions, assignments, imports): which one a symbol is cannot be told by name. */
+function pythonModuleNamesBoundTwice(root: Node): Set<string> {
+  const seen = new Map<string, number>();
+  const add = (name: string | undefined): void => { if (name) seen.set(name, (seen.get(name) ?? 0) + 1); };
+  for (const statement of namedChildren(root)) {
+    const inner = statement.type === "decorated_definition" ? statement.childForFieldName("definition") : statement;
+    if (inner?.type === "class_definition" || inner?.type === "function_definition") add(inner.childForFieldName("name")?.text);
+    else if (statement.type === "expression_statement") {
+      for (const assignment of namedChildren(statement).filter((n) => n.type === "assignment")) {
+        const left = assignment.childForFieldName("left");
+        if (left?.type === "identifier") add(left.text);
+      }
+    } else if (statement.type === "import_statement" || statement.type === "import_from_statement") {
+      for (const binding of extractImports(statement, "python")) add(binding.local ?? binding.imported);
+    }
+  }
+  return new Set([...seen].filter(([, n]) => n > 1).map(([name]) => name));
+}
+
+/**
+ * SC-04: module-level classes whose body only declares data. The body may hold a docstring (or any bare literal),
+ * `pass`, `...`, annotations that only name types, and plain names bound to literal values, with or without an
+ * annotation. A special name (`__hash__`, `__slots__`, …) is behavior. The header may name base classes only: no
+ * keyword argument (a metaclass), no call, nothing in its type parameters that runs code. The only decorator allowed
+ * is the standard library's `dataclass` with literal arguments. A name bound twice at module level is never listed.
+ * When unclear, the class counts. The base classes' names are not looked at: what the class does decides.
+ */
+export function pythonDataOnlyClasses(root: Node): string[] {
+  const out: string[] = [];
+  const twice = pythonModuleNamesBoundTwice(root);
+  for (const statement of namedChildren(root)) {
+    const decorated = statement.type === "decorated_definition" ? statement : null;
+    const classNode = decorated ? decorated.childForFieldName("definition") : statement;
+    if (!classNode || classNode.type !== "class_definition") continue;
+    const name = classNode.childForFieldName("name")?.text;
+    const body = classNode.childForFieldName("body");
+    if (!name || !body || twice.has(name)) continue;
+    const bases = classNode.childForFieldName("superclasses");
+    if (bases && !namedChildren(bases).every(pythonPlainBase)) continue;
+    const typeParameters = classNode.childForFieldName("type_parameters");
+    if (typeParameters && !pythonPlainAnnotation(typeParameters)) continue;
+    if (decorated) {
+      const bindings = pythonImportsBefore(root, decorated.startIndex);
+      const decorators = namedChildren(decorated).filter((child) => child.type === "decorator");
+      if (!decorators.every((d) => pythonPlainStdlibDataclass(d, bindings))) continue;
+    }
+    const statements = blockStatements(body).filter((st) => st.type !== "comment");
+    if (statements.length === 0) continue;
+    const dataOnly = statements.every((st) => {
+      if (st.type === "pass_statement") return true;
+      if (st.type !== "expression_statement") return false;
+      const inner = namedChildren(st).filter((child) => child.type !== "comment");
+      if (inner.length !== 1) return false;
+      const expr = inner[0]!;
+      if (expr.type !== "assignment") return pythonLiteralValue(expr);
+      const left = expr.childForFieldName("left");
+      if (left?.type !== "identifier" || /^__\w+__$/.test(left.text)) return false;
+      const type = expr.childForFieldName("type");
+      if (type && !pythonPlainAnnotation(type)) return false;
+      const right = expr.childForFieldName("right");
+      return right === null ? type !== null : pythonLiteralValue(right);
+    });
+    if (dataOnly) out.push(name);
+  }
+  return out;
+}
+
 function extractPythonDeclarationRankingExclusions(root: Node): TreeSitterPythonRankingExclusion[] {
   const out: TreeSitterPythonRankingExclusion[] = [];
   for (const classNode of root.descendantsOfType("class_definition")) {
@@ -3345,6 +3464,7 @@ export function extractTreeSitterStructure(content: string, language: string, re
       pythonBehaviorContracts,
       pythonDependencies,
       pythonRankingExclusions: extractPythonDeclarationRankingExclusions(root),
+      pythonDataOnlyClasses: pythonDataOnlyClasses(root),
       pythonThinDelegates: extractPythonThinDelegates(root),
       pythonModuleAttributes: extractPythonModuleAttributes(root, imports),
       pythonConstructorChainCalls: extractPythonConstructorChainCalls(root)
