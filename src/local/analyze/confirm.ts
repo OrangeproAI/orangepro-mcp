@@ -78,7 +78,7 @@ const SOURCE_EXTENSIONS: Record<string, ts.Extension> = {
   ".js": ts.Extension.Js, ".jsx": ts.Extension.Jsx, ".mjs": ts.Extension.Mjs, ".cjs": ts.Extension.Cjs
 };
 
-export function buildConfirmProgram(absFiles: string[], anchorFile: string): ConfirmProgram {
+export function buildConfirmProgram(absFiles: string[], anchorFile: string, importFallback = true): ConfirmProgram {
   const base = loadTsConfigFor(anchorFile).options;
   // Workspace-aware resolution: synthesize compilerOptions.paths from the
   // repo's workspaces manifest so the STANDARD compiler resolves
@@ -109,6 +109,12 @@ export function buildConfirmProgram(absFiles: string[], anchorFile: string): Con
     types: []
   };
   const rootNames = [...new Set(absFiles.map(norm))];
+  if (!importFallback) {
+    // The lookup as it was before 0.2.66: the compiler's own rules only. Smaller programs; used when the full lookup
+    // needs more memory than the machine gives the link checker.
+    const program = ts.createProgram(rootNames, options);
+    return { program, checker: program.getTypeChecker() };
+  }
   const host = ts.createCompilerHost(options);
   const cache = ts.createModuleResolutionCache(wsRoot, (x) => x, options);
   const ws = workspacePackages(wsRoot);
@@ -3069,6 +3075,8 @@ export interface ConfirmerInput {
   anchorFile: string;
   /** Asked before each pair; true ends the run and keeps what was found. */
   shouldStop?: () => boolean;
+  /** Follow imports the compiler's strict rules refuse (tsconfig per file, bundler rules, workspaces). Default true. */
+  importFallback?: boolean;
 }
 
 /**
@@ -3244,7 +3252,7 @@ export function runConfirmer(input: ConfirmerInput): ConfirmerOutput {
     absFiles.add(c.testAbs);
     absFiles.add(c.implAbs);
   }
-  const ctx = buildConfirmProgram([...absFiles], anchorFile);
+  const ctx = buildConfirmProgram([...absFiles], anchorFile, input.importFallback !== false);
 
   const seen = new Set<string>(); // dedup (testRel|symId)
   let completed = 0;

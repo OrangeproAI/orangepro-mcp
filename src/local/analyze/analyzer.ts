@@ -68,7 +68,8 @@ function extractionBackend(language: string): string {
 }
 import { ResolverCache } from "../resolve/resolverCache.js";
 import { confirmationPartialLine } from "../score/coverage.js";
-import { heapGuard, repoRootOf, resolveSpecifier, workspacePackages, runConfirmer, type ConfirmCandidate } from "./confirm.js";
+import { repoRootOf, resolveSpecifier, workspacePackages, type ConfirmCandidate } from "./confirm.js";
+import { runConfirmerIsolated } from "./confirmIsolated.js";
 import { computeRouteLinks, type RouteLinkCounts } from "./routeLinks.js";
 import { computePythonRouteLinks } from "./pyRouteLinks.js";
 import { reexportSpecifiers } from "./reexports.js";
@@ -3318,13 +3319,19 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           `Static confirmation skipped: ${involved.size} files exceed the confirmer file limit (${confirmFileLimit}), and no high-risk subset fit. Use \`--base <ref>\` for PR-scoped confirmation, or raise ORANGEPRO_MAX_CONFIRM_FILES.`
         );
       } else {
-        const result = runConfirmer({
+        const isolated = runConfirmerIsolated({
           candidates: scoped.candidates,
           symbolsByImpl: eligibleSymbolsByFile,
           existingSymIds: codeSymbolIds,
           anchorFile: path.join(root, "package.json"),
-          shouldStop: heapGuard(heapFraction > 0 && heapFraction <= 1 ? heapFraction : 0.85)
+          heapFraction: heapFraction > 0 && heapFraction <= 1 ? heapFraction : 0.85
         });
+        const result = isolated.output;
+        if (isolated.mode === "child_reduced_lookup") {
+          warnings.push(`Static confirmation used the compiler's own import rules only: the full import lookup needed more than the ${isolated.heap_mb} MB this machine gives it. Some test links that need a tsconfig alias, an extensionless or folder import may be missing.`);
+        } else if (isolated.mode === "skipped_memory") {
+          warnings.push(`Static confirmation skipped: it needed more than the ${isolated.heap_mb} MB this machine gives it, even with the compiler's own import rules. Use \`--base <ref>\` for PR-scoped confirmation, or lower ORANGEPRO_MAX_CONFIRM_FILES.`);
+        }
         const proofVerifiedAt = scanStartMs;
         const seenEdge = new Set<string>();
         let confirmedPairs = 0;
@@ -3369,6 +3376,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           capped_downgrades: result.capped_downgrades,
           skipped_files_limit: involved.size > confirmFileLimit ? involved.size : 0,
           ...withPartial(partialOf(scoped.candidates.slice(0, result.completed), result.stopped ? "memory" : "file_limit")),
+          ...(isolated.mode !== "in_process" && isolated.mode !== "child" ? { import_lookup: isolated.mode === "child_reduced_lookup" ? "compiler_rules_only" : "skipped" } : {}),
           ...(involved.size > confirmFileLimit
             ? {
                 scoped_by_risk: {
