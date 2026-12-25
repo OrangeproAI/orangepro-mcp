@@ -2,7 +2,7 @@
 
 Dates below are America/Los_Angeles (Pacific Time), converted from the npm publish timestamp (`npm view <package> time`) or from a cited GitHub release. This file covers `@orangepro/mcp-server` and `@orangepro/orangepro-mcp`. It includes only versions and dates that were verified, and it does not invent release notes. For versions that already have official notes in the repo or on GitHub, those notes are summarized or linked.
 
-## 0.2.66 — 2026-12-23
+## 0.2.66 — 2026-12-24
 
 Official notes: [docs/releases/0.2.66.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.66/docs/releases/0.2.66.md). GitHub release: [v0.2.66](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.66).
 
