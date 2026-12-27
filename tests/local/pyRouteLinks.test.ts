@@ -203,7 +203,7 @@ def test_list(client):
     expect(r.counts.app_not_traced).toBe(1);
   });
 
-  it("several matching routes, no matching route, or a computed path link nothing", () => {
+  it("two matching routes: the first registered answers (first-match order); no matching route or a computed path link nothing", () => {
     const routes = ROUTES + `
 @router.get("/name/{other}")
 async def dup(other: str):
@@ -220,9 +220,95 @@ async def dup(other: str):
     assert await client.get(f"/agents/pre{'x'}")
 `
     });
-    expect(pairs(r)).toEqual([]);
-    expect(r.counts.several_routes).toBe(1);
+    expect(pairs(r)).toEqual(["tests/api/test_unclear.py -> sym:src/api/routes/agents.py#get_agent_by_name"]);
+    expect(r.counts.several_routes).toBe(0);
     expect(r.counts.no_route).toBe(3);
+  });
+
+  it("item 66(a): a literal route registered before a parameter route answers its own path, and the other way round", () => {
+    const literalFirst = `from fastapi import APIRouter
+router = APIRouter(prefix="/messages")
+
+@router.get("/paginated")
+async def list_paginated():
+    return []
+
+@router.get("/{message_id}")
+async def get_message(message_id: str):
+    return {}
+`;
+    const parameterFirst = `from fastapi import APIRouter
+router = APIRouter(prefix="/messages")
+
+@router.get("/{message_id}")
+async def get_message(message_id: str):
+    return {}
+
+@router.get("/paginated")
+async def list_paginated():
+    return []
+`;
+    const app = `from fastapi import FastAPI
+from src.api.routes import messages
+
+app = FastAPI()
+app.include_router(messages.router)
+`;
+    const client = `import pytest
+from fastapi.testclient import TestClient
+from src.api.app import app
+
+@pytest.fixture
+def client():
+    return TestClient(app)
+`;
+    const files = (routes: string): Files => ({
+      "src/api/__init__.py": "",
+      "src/api/routes/__init__.py": "",
+      "src/api/routes/messages.py": routes,
+      "src/api/app.py": app,
+      "tests/conftest.py": client,
+      "tests/test_messages.py": `def test_page(client):
+    assert client.get("/messages/paginated")
+
+def test_one(client):
+    assert client.get("/messages/abc")
+`
+    });
+    expect(pairs(run(files(literalFirst)))).toEqual([
+      "tests/test_messages.py -> sym:src/api/routes/messages.py#get_message",
+      "tests/test_messages.py -> sym:src/api/routes/messages.py#list_paginated"
+    ]);
+    // Registered first, the parameter route answers "/messages/paginated" too, as the framework would.
+    expect(pairs(run(files(parameterFirst)))).toEqual(["tests/test_messages.py -> sym:src/api/routes/messages.py#get_message"]);
+  });
+
+  it("item 66(a): where the most specific rule answers (Flask-style converters), two matches stay unresolved", () => {
+    const r = run({
+      "src/__init__.py": "",
+      "src/app.py": `from flask import Flask
+app = Flask(__name__)
+
+@app.route("/items/<item_id>", methods=["GET"])
+def get_item(item_id):
+    return {}
+
+@app.route("/items/<name>", methods=["GET"])
+def get_named(name):
+    return {}
+`,
+      "tests/conftest.py": `import pytest
+from src.app import app
+
+@pytest.fixture
+def client():
+    return app.test_client()
+`,
+      "tests/test_items.py": `def test_item(client):
+    assert client.get("/items/abc")
+`
+    });
+    expect(pairs(r)).toEqual([]);
   });
 
   it("skipped tests, a skipping module, and a test that rebinds the fixture name link nothing", () => {

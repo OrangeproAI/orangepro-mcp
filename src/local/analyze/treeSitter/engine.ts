@@ -582,6 +582,25 @@ function collectNames(node: Node | null, out: Set<string>): void {
   for (const child of namedChildren(node)) collectNames(child, out);
 }
 
+/** The local names an assignment or `for` target binds: names, inside tuples, lists, parentheses and `*rest`. */
+function pythonLocalTargetNames(target: Node | null): string[] {
+  if (!target) return [];
+  if (target.type === "identifier") return [target.text];
+  if (!new Set(["pattern_list", "tuple_pattern", "list_pattern", "tuple", "list", "parenthesized_expression", "list_splat_pattern", "list_splat"]).has(target.type)) return [];
+  return namedChildren(target).flatMap((child) => pythonLocalTargetNames(child));
+}
+
+/** Dotted attribute targets of an assignment (`a.b`, `self.repo.save`), inside tuples and lists too. */
+function pythonReplacedAttributes(target: Node | null): string[] {
+  if (!target) return [];
+  if (target.type === "attribute") {
+    const dotted = pythonDottedName(target);
+    return dotted ? [dotted] : [];
+  }
+  if (!new Set(["pattern_list", "tuple_pattern", "list_pattern", "tuple", "list", "parenthesized_expression"]).has(target.type)) return [];
+  return namedChildren(target).flatMap((child) => pythonReplacedAttributes(child));
+}
+
 function localBindings(fn: Node, language: string): Set<string> {
   const out = new Set<string>();
   const params = fn.childForFieldName("parameters") ?? (language === "kotlin" ? namedChildren(fn).find((n) => n.type === "function_value_parameters") : null);
@@ -606,11 +625,24 @@ function localBindings(fn: Node, language: string): Set<string> {
   }
   const body = fn.childForFieldName("body") ?? (language === "kotlin" ? namedChildren(fn).find((n) => n.type === "function_body") : null);
   const walk = (node: Node): void => {
-    if (language === "python" && node.type === "assignment") collectNames(node.childForFieldName("left") ?? node.namedChild(0), out);
+    // Item 66(b): only names are bound. `obj.attr = …` and `obj[k] = …` bind nothing, so a call to a function
+    // named `attr` in the same body stays the module's function, not a local.
+    if (language === "python" && node.type === "assignment") {
+      const left = node.childForFieldName("left") ?? node.namedChild(0);
+      for (const name of pythonLocalTargetNames(left)) out.add(name);
+      // A replaced attribute (`calc.total = lambda: 4`) is recorded as itself, dotted: a later `calc.total()` runs the
+      // replacement, so linkers refuse exactly that call, and nothing else named `total`.
+      for (const dotted of pythonReplacedAttributes(left)) out.add(dotted);
+    }
     if (language === "python" && (node.type === "function_definition" || node.type === "class_definition")) collectNames(node.childForFieldName("name"), out);
-    if (language === "python" && node.type === "for_statement") collectNames(node.childForFieldName("left"), out);
-    if (language === "python" && node.type === "for_in_clause") collectNames(node.childForFieldName("left"), out);
-    if (language === "python" && node.type === "except_clause") collectNames(namedChildren(node).find((n) => n.type === "as_pattern") ?? null, out);
+    if (language === "python" && node.type === "for_statement") for (const name of pythonLocalTargetNames(node.childForFieldName("left"))) out.add(name);
+    if (language === "python" && node.type === "for_in_clause") for (const name of pythonLocalTargetNames(node.childForFieldName("left"))) out.add(name);
+    // `except mod.Error as exc` binds `exc` only, not the names of the exception it catches (item 66(b)).
+    if (language === "python" && node.type === "except_clause") {
+      const pattern = namedChildren(node).find((n) => n.type === "as_pattern");
+      const target = pattern ? namedChildren(pattern).find((n) => n.type === "as_pattern_target") ?? null : null;
+      collectNames(target, out);
+    }
     if (language === "python" && node.type === "lambda") collectNames(node.childForFieldName("parameters"), out);
     if (language === "go" && (node.type === "short_var_declaration" || node.type === "var_spec")) collectNames(node.childForFieldName("name") ?? node.namedChild(0), out);
     if (language === "go" && node.type === "range_clause") collectNames(node.childForFieldName("left"), out);

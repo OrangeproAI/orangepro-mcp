@@ -2586,6 +2586,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       instanceClass?: string,
       associationRule?: NonNullable<TreeSitterStructure["pythonProofCalls"]>[number]["associationRule"]
     ): string | null => {
+      // The test replaced this very attribute before calling it: the replacement runs, not the code.
+      if (qualifier && shadowed.has(`${qualifier}.${callee}`)) return null;
       const conv = conventionSibling(testRel, "python", codeFileSet);
       const conventionTargetRel = conv?.relPath && !isNonProductFile(conv.relPath) ? conv.relPath : null;
       const hasWildcardImport = structure.imports.some((i) => i.imported === "*");
@@ -2824,6 +2826,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           }
         } else if (c.qualifier) {
           const rootQualifier = language === "python" ? pythonQualifierRoot(c.qualifier) : c.qualifier.split(".")[0];
+          if (language === "python" && shadowed.has(`${c.qualifier}.${c.callee}`)) continue; // a replaced attribute runs the replacement
           if (language === "python" && c.receiverAnnotation && c.qualifier === rootQualifier && rootQualifier !== "self" && rootQualifier !== "cls") {
             // A call on the caller's own annotated parameter (item 70): the declared class's method. When the
             // annotation names no repository class, the call is handled as before (a shadowed local: no edge).
