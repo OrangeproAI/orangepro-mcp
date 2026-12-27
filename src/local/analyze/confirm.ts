@@ -2667,8 +2667,35 @@ export function confirmBehaviors(
             renderCall = p;
           }
         }
+        // Item 62(a): constructing or calling a class (`new X()`) runs its constructor, not its other methods.
+        // A method's runtime use comes only from a call on it (member uses above); a render use (`<X/>`) still
+        // stands for the component's own lifecycle.
+        // `new X(...).m(...)`: the one method called on the new object is used, at that call.
+        const chainedCall = (() => {
+          const created = node.parent;
+          if (!created || !ts.isNewExpression(created) || created.expression !== node) return null;
+          const access = created.parent;
+          if (!access || !ts.isPropertyAccessExpression(access) || access.expression !== created || !ts.isIdentifier(access.name)) return null;
+          const call = access.parent;
+          const name = access.name;
+          return call && ts.isCallExpression(call) && call.expression === access ? { method: name.text, call, name } : null;
+        })();
+        const chainedNames = chainedCall ? memberTargetsForClassName(target, chainedCall.method).filter((name) => !unsafeMemberTargets.has(name)) : [];
+        const usedNames = kind === "value" && memberTargetsByClass.has(target)
+          ? targetNames.filter((name) => name === target || name === `${target}.constructor` || chainedNames.includes(name))
+          : targetNames;
         for (const targetName of targetNames) {
         const st = stateFor(targetName);
+        if (kind && !usedNames.includes(targetName) && !anc.inTypeContext && !anc.inMockFactory && !anc.inSkipped) {
+          st.nonRuntimeReasons.add("its class is constructed, but this method is never called");
+          continue;
+        }
+        if (kind && chainedCall && chainedNames.includes(targetName) && !anc.inTypeContext && !anc.inMockFactory && !anc.inSkipped) {
+          const tb = enclosingTestBlock(chainedCall.call);
+          if (tb) st.runtimeUses.push({ node: chainedCall.name, useExpr: chainedCall.call, kind: "value", block: tb, src: importSourceOf(node), renderCall: null });
+          else st.nonRuntimeReasons.add("runtime use is outside any test block");
+          continue;
+        }
         if (anc.inTypeContext) st.nonRuntimeReasons.add("used only in a type position");
         else if (anc.inMockFactory) st.nonRuntimeReasons.add("used only inside a mock factory");
         else if (anc.inSkipped) st.nonRuntimeReasons.add("used only inside a skipped/disabled test");
