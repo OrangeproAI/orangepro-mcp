@@ -2,7 +2,8 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "nod
 import { join, resolve } from "node:path";
 import ts from "typescript";
 import { applyAdditivePatch, parseAdditivePatch, readNewTest } from "./candidatePatch.js";
-import { checkBrief, earlierAttempts, loadFaultRun, opVerifyTest, setRefusingCommand, type FaultRun, type VerifyTestResult } from "./candidateTest.js";
+import { checkBrief, checkSourceMatchesGraph, earlierAttempts, loadFaultRun, opVerifyTest, setRefusingCommand, type FaultRun, type VerifyTestResult } from "./candidateTest.js";
+import { DRAFT_PROVIDERS, providersPresent, providerVariable } from "./draftProvider.js";
 import { ASSERTION_RECORD_VERSION, MAX_CANDIDATE_ATTEMPTS, type AssertionRecord, type GenerationRequest } from "./contracts/candidate.js";
 import { unifiedFileDiff } from "./contracts/faultRecord.js";
 import { newRunId, recordBytes, sha256Hex, writeFileAtomic, writeRunManifest } from "./contracts/io.js";
@@ -28,13 +29,13 @@ import { workspacePaths } from "./workspace.js";
 // key's exact value first, and error text is redacted by that value, not only by a key's usual shape.
 
 const PROVIDER_VARS = ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OLLAMA_BASE_URL", "OLLAMA_MODEL", "ORANGEPRO_PROVIDER"];
-const PROVIDERS: ProviderName[] = ["anthropic", "openai", "ollama"];
+const PROVIDERS: ProviderName[] = DRAFT_PROVIDERS;
 const DEFAULT_MODELS: Partial<Record<ProviderName, string>> = { anthropic: "claude-opus-5-5" };
 const MAX_REPLY_BYTES = 64 * 1024;
 const MAX_OUTPUT_TOKENS = 16_000;
 const DEFAULT_DEADLINE_MS = 30 * 60 * 1000;
 
-export const DRAFT_REFUSALS = ["no_provider", "provider_ambiguous", "key_exposed", "model_use_off"] as const;
+export const DRAFT_REFUSALS = ["no_provider", "provider_ambiguous", "key_exposed", "model_use_off", "source_mismatch"] as const;
 
 const refuse = (code: string, detail: string): never => {
   throw new ProbeFaultRefusal(code, detail, "draft-test");
@@ -90,7 +91,7 @@ interface ModelReply {
 /** The provider named on the command line or in ORANGEPRO_PROVIDER; with neither, the one provider whose key is set. Two or more keys and no name is refused. */
 function chooseProvider(env: NodeJS.ProcessEnv, opts: DraftTestOptions): { name: ProviderName; model: string | undefined } {
   const named = (opts.provider || env.ORANGEPRO_PROVIDER || "").trim().toLowerCase();
-  const present = PROVIDERS.filter((p) => (p === "ollama" ? Boolean(env.OLLAMA_BASE_URL) : Boolean(env[`${p.toUpperCase()}_API_KEY`])));
+  const present = providersPresent(env);
   let name: ProviderName;
   if (named) {
     if (!PROVIDERS.includes(named as ProviderName)) return refuse("no_provider", `unknown provider ${JSON.stringify(named)}: name anthropic, openai or ollama.`);
@@ -98,7 +99,7 @@ function chooseProvider(env: NodeJS.ProcessEnv, opts: DraftTestOptions): { name:
   } else if (present.length === 0) {
     return refuse("no_provider", "no model key in this command's environment: give ANTHROPIC_API_KEY (or OPENAI_API_KEY, or OLLAMA_BASE_URL) to this one command. Keys are never read from a file.");
   } else if (present.length > 1) {
-    return refuse("provider_ambiguous", `more than one provider is set (${present.map((p) => (p === "ollama" ? "OLLAMA_BASE_URL" : `${p.toUpperCase()}_API_KEY`)).join(", ")}): name one with --provider or ORANGEPRO_PROVIDER.`);
+    return refuse("provider_ambiguous", `more than one provider is set (${present.map(providerVariable).join(", ")}): name one with --provider or ORANGEPRO_PROVIDER, the same provider for every step of the chain.`);
   } else {
     name = present[0]!;
   }
@@ -321,6 +322,15 @@ async function draft(root: string, opts: DraftTestOptions, deps: DraftTestDeps):
   // ── the fault run and the brief, checked as verify-test checks them, before any provider call ──
   const run: FaultRun = loadFaultRun(root, opts.from_run);
   const sourceRoot = resolve(opts.source ?? root);
+  // The checkout must be the analyzed one before anything is sent: verify-test would refuse it only after a paid answer.
+  try {
+    checkSourceMatchesGraph(root, sourceRoot);
+  } catch (error) {
+    if (error instanceof ProbeFaultRefusal) refuse("source_mismatch", error.message.replace(/^[a-z-]+ refused \([^)]*\): /, ""));
+    throw error;
+  } finally {
+    setRefusingCommand("draft-test");
+  }
   const { requestBytes, requestSha, briefCheck } = checkBrief(root, run, opts.brief, sourceRoot);
   const request = JSON.parse(requestBytes.toString("utf8")) as GenerationRequest;
   const runsDir = join(workspacePaths(root).dir, "proof-runs");
@@ -428,8 +438,9 @@ async function draft(root: string, opts: DraftTestOptions, deps: DraftTestDeps):
           try {
             verify = opVerifyTest(root, { from_run: opts.from_run, brief: opts.brief, candidate_bytes: patch, assertion: record, source: opts.source }, deps);
           } catch (error) {
-            if (!(error instanceof ProbeFaultRefusal || error instanceof ProofRefusalError)) throw error;
-            failure = `verify-test refused it: ${redact(error.message.replace(/^[a-z-]+ refused /, ""))}`;
+            // Any stop after a paid answer is recorded, never lost: the draft stays for verify-test --candidate.
+            if (error instanceof ProbeFaultRefusal || error instanceof ProofRefusalError) failure = `verify-test refused it: ${redact(error.message.replace(/^[a-z-]+ refused /, ""))}`;
+            else failure = `verify-test stopped: ${redact(error instanceof Error ? error.message : String(error))}`;
           } finally {
             setRefusingCommand("draft-test");
           }

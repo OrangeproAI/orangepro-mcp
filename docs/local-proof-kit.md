@@ -477,7 +477,10 @@ original, a whole-suite count other than the fixture's baseline, or selected tes
 the whole suite. It writes a brief (`generation-request.json` and `brief.md`): the approved expected
 behavior, the fault, what the existing tests did on both copies, the selected test files as the
 commit has them, where the new test goes, and a template for the assertion record. It runs
-nothing. Whoever writes the test (a coding agent, a model, or a person) returns two files:
+nothing. It refuses `source_mismatch` when `--source` names a folder other than the analyzed
+checkout, and its last line (and `draft_provider` in `--json`) says which model provider
+`opro draft-test` would use: the one named, the only one set, or, when several keys are set, the
+`--provider` flag it will need, so one provider serves every step of a chain. Whoever writes the test (a coding agent, a model, or a person) returns two files:
 
 - a patch, as `git diff` writes it, that only adds lines to one of the selected test files: one
   new `it(…)` statement with everything the test needs inside it. The test may change only what it
@@ -544,7 +547,10 @@ still reviewed. `probe-fault` and `export-tests` use the same channel.
 
 `opro draft-test --from-run <run> --brief <brief run> [--provider anthropic|openai|ollama] [--model <id>]`
 lets OrangePro write that test with your model and your key. The key comes only from that command's
-environment (`ANTHROPIC_API_KEY=… opro draft-test …`); name the provider when more than one key is set.
+environment (`ANTHROPIC_API_KEY=… opro draft-test …`); name the provider when more than one key is set. It
+checks `--source` before any model call (`source_mismatch`), and a draft whose verification stops on
+an unexpected error is kept in its run folder (`draft.json` names the error), so a paid answer can
+still be checked with `opro verify-test --candidate`.
 Once the provider is built, every provider variable is removed from the environment, before
 verify-test, git or docker starts. Nothing it writes may hold the key's exact value, and error text
 is redacted by that value. A `*_BASE_URL` value is printed and recorded only as its variable's name

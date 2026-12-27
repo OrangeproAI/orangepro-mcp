@@ -1008,7 +1008,7 @@ function assertProofTargetMatchesSymbol(opts: DynamicProofOptions, symbolTarget:
   }
 }
 
-function assertProofSourceMatchesGraph(sourceRoot: string, graph: LocalGraph): void {
+export function assertProofSourceMatchesGraph(sourceRoot: string, graph: LocalGraph): void {
   const graphRoot = resolve(graph.workspace.root);
   if (sourceRoot !== graphRoot) {
     throw new Error(
