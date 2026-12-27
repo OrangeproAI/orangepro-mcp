@@ -67,7 +67,7 @@ import { createRequire } from "node:module";
 // carries per-symbol body/doc traits; warm v19 entries lack all of them.
 // v24: a local helper carries the names a wrapper call exports it under; a body that only hands its
 // props on to one JSX element is a trivial body.
-export const PARSER_VERSION = 24;
+export const PARSER_VERSION = 25;
 
 /** Tool package version, folded into the cache guard so UPGRADES auto-invalidate
  *  the cache — bumping PARSER_VERSION by hand is a discipline; this is a lock.

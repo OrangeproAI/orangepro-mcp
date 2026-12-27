@@ -42,6 +42,11 @@ export interface TreeSitterRawCall {
   /** Go only: receiver variable + base type of the enclosing method (`t` / `task` in `func (t *task) Run()`). */
   receiverVar?: string;
   receiverType?: string;
+  /**
+   * Python only: the caller's own parameter `p` in a call `p.m(...)` is annotated with this plain or
+   * dotted name (`p: Service`, `p: mod.Service`, `p: DService`) and is never rebound in the caller's body.
+   */
+  receiverAnnotation?: string;
 }
 
 export interface TreeSitterGoProofCall extends TreeSitterRawCall {
@@ -122,6 +127,11 @@ export interface TreeSitterPythonClassInfo {
   bases: string[];
   /** Methods explicitly decorated @classmethod or @staticmethod on this class. */
   classStaticMethods: string[];
+  /**
+   * Methods whose body stands for an override: @abstractmethod, or a body that is only a docstring,
+   * `pass`, `...` or `raise NotImplementedError`. A call through the declared type cannot name the code that runs.
+   */
+  abstractMethods?: string[];
 }
 
 export interface TreeSitterPythonDependency {
@@ -210,6 +220,13 @@ export interface TreeSitterStructure {
   pythonRankingExclusions?: TreeSitterPythonRankingExclusion[];
   /** SC-04: module-level classes whose body only declares data; the analyzer leaves them uncounted. */
   pythonDataOnlyClasses?: string[];
+  /**
+   * Methods whose whole body is `return [await] self.<attr>.<m>(…)` passing each of its own parameters once,
+   * by position or as `name=name`, and nothing else: plumbing in the sense of CLAUDE.md.
+   */
+  pythonSelfPassThroughs?: string[];
+  /** Module-level aliases bound once as `X = Annotated[T, ...]`: alias → T (a plain or dotted name). */
+  pythonAnnotatedAliases?: Record<string, string>;
   /** Exact forwarding shapes; analyzer later proves the import is out-of-repo. */
   pythonThinDelegates?: TreeSitterPythonThinDelegate[];
   /** Non-call, direct module.attribute reads only; scorer consumes exact targets. */
@@ -1642,7 +1659,13 @@ const FASTAPI_HTTP_METHODS = new Set(["get", "post", "put", "patch", "delete", "
 
 function pythonStaticString(node: Node | null): string | null {
   if (!node || node.type !== "string") return null;
+  // Only a plain literal: an f-string or a bytes literal is not a static text value.
+  const start = namedChildren(node).find((child) => child.type === "string_start")?.text ?? "";
+  if (/[fFbB]/.test(start.replace(/["']/g, ""))) return null;
+  if (node.descendantsOfType("interpolation").some(Boolean)) return null;
   const contents = node.descendantsOfType("string_content").filter((n): n is Node => Boolean(n));
+  // `""` has no content node at all: it is the empty string (a route declared at its router's prefix).
+  if (contents.length === 0) return namedChildren(node).every((child) => child.type === "string_start" || child.type === "string_end") ? "" : null;
   if (contents.length !== 1) return null;
   return contents[0]?.text ?? null;
 }
@@ -2839,6 +2862,118 @@ function extractPythonProofCalls(root: Node, imports: TreeSitterImportBinding[])
   return out;
 }
 
+/** @abstractmethod, or a body that is only a docstring, `pass`, `...` or `raise NotImplementedError[(...)]`. */
+function pythonMethodStandsForOverride(fn: Node): boolean {
+  const decorated = fn.parent?.type === "decorated_definition" ? fn.parent : null;
+  if (decorated && namedChildren(decorated).some((child) => child.type === "decorator" && /^@(?:abc\.)?abstractmethod$/.test(child.text.trim()))) return true;
+  const body = fn.childForFieldName("body");
+  if (!body) return false;
+  const statements = namedChildren(body).filter((statement) => statement.type !== "comment");
+  const isDocstring = (statement: Node): boolean => statement.type === "expression_statement" && namedChildren(statement).length === 1 && namedChildren(statement)[0]!.type === "string";
+  const rest = statements.length > 0 && isDocstring(statements[0]!) ? statements.slice(1) : statements;
+  if (rest.length === 0) return true;
+  if (rest.length > 1) return false;
+  const only = rest[0]!;
+  if (only.type === "pass_statement") return true;
+  if (only.type === "expression_statement" && namedChildren(only).length === 1 && namedChildren(only)[0]!.type === "ellipsis") return true;
+  if (only.type === "raise_statement") {
+    const raised = namedChildren(only)[0] ?? null;
+    const name = raised?.type === "call" ? raised.childForFieldName("function")?.text : raised?.text;
+    return name === "NotImplementedError";
+  }
+  return false;
+}
+
+/** Module-level `X = Annotated[T, ...]` bound exactly once (typing or typing_extensions): X → T. */
+function pythonAnnotatedAliases(root: Node, imports: TreeSitterImportBinding[]): Record<string, string> {
+  const annotatedNames = new Set(
+    imports
+      .filter((b) => b.kind === "named" && b.imported === "Annotated" && (b.module === "typing" || b.module === "typing_extensions"))
+      .map((b) => b.local)
+  );
+  const typingModules = new Set(imports.filter((b) => b.kind === "module" && (b.module === "typing" || b.module === "typing_extensions")).map((b) => b.local));
+  const bound = new Map<string, number>();
+  const found = new Map<string, string>();
+  for (const statement of namedChildren(root)) {
+    if (statement.type !== "expression_statement") continue;
+    const assignment = namedChildren(statement)[0];
+    if (assignment?.type !== "assignment") continue;
+    const left = assignment.childForFieldName("left");
+    if (left?.type !== "identifier") continue;
+    bound.set(left.text, (bound.get(left.text) ?? 0) + 1);
+    const right = assignment.childForFieldName("right");
+    if (right?.type !== "subscript") continue;
+    const head = right.childForFieldName("value");
+    const headText = head?.text ?? "";
+    const isAnnotated = annotatedNames.has(headText) || [...typingModules].some((m) => headText === `${m}.Annotated`);
+    if (!isAnnotated) continue;
+    const first = right.childForFieldName("subscript");
+    const target = first?.text ?? "";
+    if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(target)) found.set(left.text, target);
+  }
+  for (const statement of namedChildren(root)) {
+    // Any other module-level binding of the same name (def, class, import, for, with) makes it unsure.
+    if (statement.type === "function_definition" || statement.type === "class_definition") {
+      const name = statement.childForFieldName("name")?.text;
+      if (name) bound.set(name, (bound.get(name) ?? 0) + 1);
+    }
+  }
+  for (const b of imports) bound.set(b.local, (bound.get(b.local) ?? 0) + 1);
+  return Object.fromEntries([...found].filter(([name]) => bound.get(name) === 1).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** A Python function's parameters annotated with a plain or dotted name and never rebound in its body. */
+function pythonTypedParameters(fn: Node): Map<string, string> {
+  const out = new Map<string, string>();
+  const params = fn.childForFieldName("parameters");
+  if (!params) return out;
+  for (const parameter of namedChildren(params)) {
+    if (parameter.type !== "typed_parameter" && parameter.type !== "typed_default_parameter") continue;
+    const name = parameter.childForFieldName("name") ?? namedChildren(parameter)[0] ?? null;
+    if (name?.type !== "identifier") continue;
+    const type = (parameter.childForFieldName("type")?.text ?? "").trim();
+    if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$/.test(type)) out.set(name.text, type);
+  }
+  if (out.size === 0) return out;
+  const body = fn.childForFieldName("body");
+  const rebound = new Set<string>();
+  const walk = (node: Node): void => {
+    switch (node.type) {
+      case "assignment":
+      case "augmented_assignment":
+        collectNames(node.childForFieldName("left") ?? node.namedChild(0), rebound);
+        break;
+      case "named_expression":
+        collectNames(node.childForFieldName("name") ?? node.namedChild(0), rebound);
+        break;
+      case "for_statement":
+      case "for_in_clause":
+        collectNames(node.childForFieldName("left"), rebound);
+        break;
+      case "as_pattern":
+        collectNames(namedChildren(node).find((child) => child.type === "as_pattern_target") ?? namedChildren(node)[1] ?? null, rebound);
+        break;
+      case "delete_statement":
+      case "global_statement":
+      case "nonlocal_statement":
+        collectNames(node, rebound);
+        break;
+      case "lambda":
+        collectNames(node.childForFieldName("parameters"), rebound);
+        break;
+      case "function_definition":
+      case "class_definition":
+        collectNames(node.childForFieldName("name"), rebound);
+        if (node.type === "function_definition") collectNames(node.childForFieldName("parameters"), rebound);
+        break;
+    }
+    for (const child of namedChildren(node)) walk(child);
+  };
+  if (body) walk(body);
+  for (const name of rebound) out.delete(name);
+  return out;
+}
+
 function pythonClassInfos(root: Node): TreeSitterPythonClassInfo[] {
   const out: TreeSitterPythonClassInfo[] = [];
   for (const node of root.descendantsOfType("class_definition")) {
@@ -2857,7 +2992,14 @@ function pythonClassInfos(root: Node): TreeSitterPythonClassInfo[] {
           .map((method) => method?.childForFieldName("name")?.text)
           .filter((method): method is string => Boolean(method))
       : [];
-    if (name) out.push({ name, bases, classStaticMethods: [...new Set(classStaticMethods)].sort() });
+    const abstractMethods = body
+      ? namedChildren(body)
+          .map((member) => (member.type === "decorated_definition" ? namedChildren(member).find((child) => child.type === "function_definition") ?? null : member))
+          .filter((method): method is Node => Boolean(method) && method!.type === "function_definition" && pythonMethodStandsForOverride(method!))
+          .map((method) => method.childForFieldName("name")?.text)
+          .filter((method): method is string => Boolean(method))
+      : [];
+    if (name) out.push({ name, bases, classStaticMethods: [...new Set(classStaticMethods)].sort(), ...(abstractMethods.length ? { abstractMethods: [...new Set(abstractMethods)].sort() } : {}) });
   }
   return out;
 }
@@ -3264,6 +3406,44 @@ function pythonModuleImportAliases(root: Node): Map<string, string> {
   return out;
 }
 
+/** See TreeSitterStructure.pythonSelfPassThroughs. */
+function extractPythonSelfPassThroughs(root: Node): string[] {
+  const out: string[] = [];
+  for (const fn of root.descendantsOfType("function_definition")) {
+    if (!fn || hasPythonFunctionAncestor(fn)) continue;
+    const symbol = pythonQualifiedFunctionName(fn);
+    const params = pythonParameterNames(fn);
+    const body = fn.childForFieldName("body");
+    if (!symbol || !params || params[0] !== "self" || !body) continue;
+    const own = params.slice(1);
+    const statements = blockStatements(body);
+    if (statements.length > 0 && pythonDocstringStatement(statements[0]!)) statements.shift();
+    if (statements.length !== 1 || statements[0]!.type !== "return_statement") continue;
+    let expression = namedChildren(statements[0]!)[0] ?? null;
+    if (expression?.type === "await") expression = namedChildren(expression)[0] ?? null;
+    if (expression?.type !== "call") continue;
+    const callee = expression.childForFieldName("function");
+    const holder = callee?.type === "attribute" ? callee.childForFieldName("object") : null;
+    if (holder?.type !== "attribute" || holder.childForFieldName("object")?.text !== "self") continue;
+    const argList = expression.childForFieldName("arguments");
+    if (!argList || argList.type !== "argument_list") continue;
+    const used: string[] = [];
+    let plain = true;
+    for (const arg of namedChildren(argList)) {
+      if (arg.type === "comment") continue;
+      if (arg.type === "identifier") used.push(arg.text);
+      else if (arg.type === "keyword_argument" && arg.childForFieldName("value")?.type === "identifier" && arg.childForFieldName("name")?.text === arg.childForFieldName("value")?.text) used.push(arg.childForFieldName("name")!.text);
+      else plain = false;
+    }
+    if (!plain || used.length !== own.length || new Set(used).size !== used.length || !own.every((name) => used.includes(name))) continue;
+    // Positional arguments must keep the parameters' order.
+    const positional = namedChildren(argList).filter((arg) => arg.type === "identifier").map((arg) => arg.text);
+    if (positional.some((name, index) => own[index] !== name)) continue;
+    out.push(symbol);
+  }
+  return out;
+}
+
 function extractPythonThinDelegates(root: Node): TreeSitterPythonThinDelegate[] {
   const out: TreeSitterPythonThinDelegate[] = [];
   const imports = pythonModuleImportAliases(root);
@@ -3394,6 +3574,7 @@ export function extractTreeSitterStructure(content: string, language: string, re
   const root = tree.rootNode;
   const calls: TreeSitterRawCall[] = [];
   const callerReceivers = new Map<string, { receiverVar: string; receiverType: string }>();
+  const callerTypedParameters = new Map<string, Map<string, string>>();
   const isCallableNode = (node: Node): boolean =>
     (language === "java" && node.type === "method_declaration") ||
     (language === "python" && node.type === "function_definition") ||
@@ -3425,6 +3606,8 @@ export function extractTreeSitterStructure(content: string, language: string, re
         }
         if (name && language === "python" && node.type === "function_definition") {
           name = pythonQualifiedFunctionName(node) ?? name;
+          // Set for every definition, so a later definition with the same name never inherits an earlier one's.
+          callerTypedParameters.set(name, pythonTypedParameters(node));
         }
         if (name) {
           nextCaller = name;
@@ -3435,7 +3618,8 @@ export function extractTreeSitterStructure(content: string, language: string, re
     }
     const parts = callParts(node, language);
     if (nextCaller && parts) {
-      calls.push({ caller: nextCaller, ...parts, shadowed: [...nextShadowed], ...(callerReceivers.get(nextCaller) ?? {}) });
+      const receiverAnnotation = language === "python" && parts.qualifier ? callerTypedParameters.get(nextCaller)?.get(parts.qualifier) : undefined;
+      calls.push({ caller: nextCaller, ...parts, shadowed: [...nextShadowed], ...(callerReceivers.get(nextCaller) ?? {}), ...(receiverAnnotation ? { receiverAnnotation } : {}) });
     }
     for (const child of namedChildren(node)) visit(child, nextCaller, nextShadowed, nextInsideFunction);
   };
@@ -3465,6 +3649,8 @@ export function extractTreeSitterStructure(content: string, language: string, re
       pythonDependencies,
       pythonRankingExclusions: extractPythonDeclarationRankingExclusions(root),
       pythonDataOnlyClasses: pythonDataOnlyClasses(root),
+      pythonAnnotatedAliases: pythonAnnotatedAliases(root, imports),
+      pythonSelfPassThroughs: extractPythonSelfPassThroughs(root),
       pythonThinDelegates: extractPythonThinDelegates(root),
       pythonModuleAttributes: extractPythonModuleAttributes(root, imports),
       pythonConstructorChainCalls: extractPythonConstructorChainCalls(root)

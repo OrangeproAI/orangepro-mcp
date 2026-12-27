@@ -2737,6 +2737,54 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
       return goPkgMethods.get(dir)?.get(member);
     };
+    // ---- E2R (items 70, 71): two exact Python receivers the production linker did not follow.
+    // `from pkg import mod` where `pkg.mod` is a repository file (not a name defined in `pkg`): a module binding.
+    const pythonNamedModuleFile = (rel: string, b: NonTsImportBinding | undefined): string | null => {
+      if (b?.kind !== "named" || !b.imported || b.imported === "*" || !b.module) return null;
+      if (b.targetRel && symbolKind(b.targetRel, b.imported) !== undefined) return null;
+      const joined = b.module.endsWith(".") ? `${b.module}${b.imported}` : `${b.module}.${b.imported}`;
+      const file = resolvePythonImport(rel, joined);
+      return file && file !== b.targetRel && !isNonProductFile(file) ? file : null;
+    };
+    // The repository class a name stands for in one file: a class defined there, an imported class (one
+    // re-export hop), `mod.Class` through a module binding, or a module-level `X = Annotated[T, ...]` alias.
+    const pythonClassForName = (rel: string, name: string, depth = 0): { targetRel: string; className: string } | null => {
+      if (depth > 3 || isNonProductFile(rel)) return null;
+      const structure = nonTsStructureByFile.get(rel)?.structure;
+      const bindings = importBindingsByFile.get(rel);
+      const dotted = name.split(".");
+      if (dotted.length === 2) {
+        const b = bindings?.get(dotted[0]!);
+        const moduleFile = b?.kind === "module" ? b.targetRel ?? null : pythonNamedModuleFile(rel, b);
+        return moduleFile ? pythonClassForName(moduleFile, dotted[1]!, depth + 1) : null;
+      }
+      if (dotted.length !== 1) return null;
+      const alias = structure?.pythonAnnotatedAliases?.[name];
+      if (alias) return pythonClassForName(rel, alias, depth + 1);
+      if (symbolKind(rel, name) === "class") return { targetRel: rel, className: name };
+      const b = bindings?.get(name);
+      if (b?.kind !== "named" || !b.imported || !b.targetRel || isNonProductFile(b.targetRel)) return null;
+      if (symbolKind(b.targetRel, b.imported) === "class" || symbolKind(b.targetRel, b.imported) === undefined) {
+        const exported = resolvePythonClassExport(rel, b.targetRel, b.imported);
+        if (exported) return exported;
+      }
+      const targetAlias = nonTsStructureByFile.get(b.targetRel)?.structure.pythonAnnotatedAliases?.[b.imported];
+      return targetAlias ? pythonClassForName(b.targetRel, targetAlias, depth + 1) : null;
+    };
+    // The method a call `p.m()` on a `C`-typed parameter names: C's own, else the one repository base that
+    // defines it (single-base walk, five levels). An abstract or empty method stands for an override: no edge.
+    const pythonMethodOnClass = (targetRel: string, className: string, method: string, depth = 0): string | null => {
+      if (depth > 5) return null;
+      const info = nonTsStructureByFile.get(targetRel)?.structure.pythonClasses?.find((c) => c.name === className);
+      const own = pythonQualifiedMemberId(targetRel, className, method);
+      if (own) return info?.abstractMethods?.includes(method) ? null : own;
+      const bases = (info?.bases ?? [])
+        .map((base) => pythonClassForName(targetRel, base))
+        .filter((base): base is { targetRel: string; className: string } => Boolean(base));
+      if (bases.length !== 1) return null;
+      return pythonMethodOnClass(bases[0]!.targetRel, bases[0]!.className, method, depth + 1);
+    };
+
     for (const [rel, { language, structure }] of nonTsStructureByFile) {
       const localSyms = symbolsByFile.get(rel);
       if (!localSyms) continue;
@@ -2770,6 +2818,17 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           }
         } else if (c.qualifier) {
           const rootQualifier = language === "python" ? pythonQualifierRoot(c.qualifier) : c.qualifier.split(".")[0];
+          if (language === "python" && c.receiverAnnotation && c.qualifier === rootQualifier && rootQualifier !== "self" && rootQualifier !== "cls") {
+            // A call on the caller's own annotated parameter (item 70): the declared class's method. When the
+            // annotation names no repository class, the call is handled as before (a shadowed local: no edge).
+            const declared = pythonClassForName(rel, c.receiverAnnotation);
+            if (declared) {
+              const target = pythonMethodOnClass(declared.targetRel, declared.className, c.callee);
+              if (target) emitCall(callerId, target, rel);
+              else recordExternalCallee(callerId, `${c.qualifier}.${c.callee}`);
+              continue;
+            }
+          }
           if (shadowed.has(rootQualifier) && !(language === "python" && (rootQualifier === "self" || rootQualifier === "cls"))) continue;
           const b = imports?.get(rootQualifier);
           if (language === "python") {
@@ -2786,6 +2845,9 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
               emitCall(callerId, selfMember ?? localClassMember ?? importedClassMember!, rel);
             } else if (b?.kind === "module" && b.targetRel && symbolsByFile.get(b.targetRel)?.has(c.callee)) {
               emitCall(callerId, `sym:${b.targetRel}#${c.callee}`, rel);
+            } else if (c.qualifier === rootQualifier && pythonNamedModuleFile(rel, b) && symbolsByFile.get(pythonNamedModuleFile(rel, b)!)?.has(c.callee)) {
+              // `from pkg import mod`, then `mod.f()` (item 71): the same rule as `import pkg.mod as mod`.
+              emitCall(callerId, `sym:${pythonNamedModuleFile(rel, b)}#${c.callee}`, rel);
             } else if (b && !b.targetRel && shouldRetainPythonImportedSink(b, c.callee)) {
               const qualifier = b.kind === "named" ? c.qualifier.replace(/\([^)]*\)/g, "") : c.qualifier;
               recordImportedStaticCallee(callerId, `${qualifier}.${c.callee}`);
@@ -2991,6 +3053,14 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
       if (node.denominator_eligible === true) continue;
       const callableName = (node.title ?? "").split(".").pop() ?? node.title ?? "";
       if (callableName.startsWith("_") || node.properties.denominator_reason_code !== "not_entry_point_adjacent") continue;
+      // A method that only hands its own arguments to `self.<attr>.<m>` is plumbing: route reach does not make it count.
+      const passThroughRel = id.slice(4).split("#")[0]!;
+      const passThroughName = id.split("#")[1] ?? "";
+      if (nonTsStructureByFile.get(passThroughRel)?.structure.pythonSelfPassThroughs?.includes(passThroughName)) {
+        node.properties.denominator_reason_code = "pass_through";
+        node.denominator_reason = "Only hands its own arguments to one other method (self.<attr>.<method>) — reached from a route, kept in the graph, not counted.";
+        continue;
+      }
       node.denominator_eligible = true;
       node.denominator_reason = "Transitively reachable from a Python framework entrypoint through exact static calls.";
       node.properties.denominator_promotion = "python_entrypoint_reachable";
