@@ -1,8 +1,10 @@
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { opTestBrief } from "../../src/local/candidateTest.js";
+import { opTestBrief, renderTestBrief } from "../../src/local/candidateTest.js";
+import { draftProviderFor, draftProviderLine } from "../../src/local/draftProvider.js";
 import { verifyRunFolder } from "../../src/local/contracts/io.js";
 import { draftPrompt, insertTest, opDraftTest, parseReply, repairChange, type DraftTestDeps, type DraftTestResult } from "../../src/local/draftTest.js";
 import { ProbeFaultRefusal } from "../../src/local/faultProbe.js";
@@ -274,5 +276,45 @@ describe("opro draft-test (J1)", { timeout: 180_000 }, () => {
     expect(repairChange(chained, weakened)).toBeNull();
     expect(repairChange(chained, weakened, file)).toBe("another assertion line");
     expect(repairChange(chained, { ...chained, test: chained.test.replace("var ms = 1500;", "var ms = 1000 + 500;") }, file)).toBeNull();
+  });
+
+  it("case G 1: test-brief says up front which provider draft-test will use, by draft-test's own rules", () => {
+    const two = { ANTHROPIC_API_KEY: KEY, OPENAI_API_KEY: "sk-openai-0123456789" };
+    expect(draftProviderFor(two)).toEqual({ state: "ambiguous", set: ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] });
+    expect(draftProviderLine(draftProviderFor(two))).toContain("needs --provider anthropic or --provider openai");
+    expect(draftProviderFor({ ...two, ORANGEPRO_PROVIDER: "anthropic" })).toMatchObject({ state: "chosen", provider: "anthropic", named: true });
+    expect(draftProviderFor(two, "openai")).toMatchObject({ state: "chosen", provider: "openai", named: true });
+    expect(draftProviderFor({ ANTHROPIC_API_KEY: KEY })).toMatchObject({ state: "chosen", provider: "anthropic", named: false, model_use: "off" });
+    expect(draftProviderFor({ ANTHROPIC_API_KEY: KEY, ORANGEPRO_MODEL_USE: "allow" })).toMatchObject({ model_use: "allowed" });
+    expect(draftProviderFor({})).toEqual({ state: "none" });
+    expect(draftProviderFor({}, "gemini")).toEqual({ state: "unknown_name", name: "gemini" });
+    const w = workspace();
+    const run = probe(w, ROUNDING, { full_suite: true });
+    const brief = opTestBrief(w.repo, { from_run: run.run_dir }, { runId: () => "run_brief_cg1", env: two });
+    expect(brief.draft_provider.state).toBe("ambiguous");
+    expect(renderTestBrief(brief).at(-1)).toMatch(/^Drafting: ANTHROPIC_API_KEY and OPENAI_API_KEY are both set/);
+  });
+
+  it("case G 3: a --source that is not the analyzed checkout is refused by test-brief and by draft-test before any model call", async () => {
+    const s = survived();
+    const other = mkdtempSync(path.join(tmpdir(), "opro-cg3-"));
+    const before = runs(s.w);
+    expect(await refusal(async () => opTestBrief(s.w.repo, { from_run: s.faultRun, source: other }, { runId: () => "run_brief_cg3" }))).toMatch(/^source_mismatch: .*does not match the analyzed graph root/);
+    const provider = new FakeProvider([reply()]);
+    expect(await refusal(() => opDraftTest(s.w.repo, { from_run: s.faultRun, brief: s.brief, source: other }, draftDeps(provider, { ANTHROPIC_API_KEY: KEY })))).toMatch(/^source_mismatch/);
+    expect(provider.prompts).toHaveLength(0);
+    expect(runs(s.w)).toEqual(before);
+  });
+
+  it("case G 3: a draft whose verification stops on an unexpected error is kept, with the error, not lost", async () => {
+    const s = survived();
+    const d = draftDeps(new FakeProvider([reply()]), { ANTHROPIC_API_KEY: KEY });
+    d.container = () => { throw new Error("container went away"); };
+    const res = await opDraftTest(s.w.repo, { from_run: s.faultRun, brief: s.brief }, d);
+    const first = res.attempts[0]!;
+    const record = readRun(s.w, first.draft_run, "draft.json");
+    expect(record.failure).toMatch(/^verify-test stopped: container went away/);
+    expect(record.verify_run).toBeNull();
+    expect(existsSync(path.join(s.w.repo, first.draft_run, "candidate.patch"))).toBe(true);
   });
 });

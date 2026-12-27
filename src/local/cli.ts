@@ -1217,7 +1217,7 @@ async function main(): Promise<number> {
       };
       try {
         if (command === "test-brief") {
-          const res = opTestBrief(cwd, { from_run: need("from-run"), source: typeof flags.source === "string" ? flags.source : undefined, ...(typeof flags["add-to"] === "string" ? { add_to: flags["add-to"] } : {}) }, {});
+          const res = opTestBrief(cwd, { from_run: need("from-run"), source: typeof flags.source === "string" ? flags.source : undefined, ...(typeof flags["add-to"] === "string" ? { add_to: flags["add-to"] } : {}) }, { provider: typeof flags.provider === "string" ? flags.provider : undefined });
           if (json) printJson(res);
           else for (const line of renderTestBrief(res)) out(line);
           return 0;

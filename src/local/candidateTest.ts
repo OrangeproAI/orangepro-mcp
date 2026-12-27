@@ -41,7 +41,8 @@ import {
 import { installedRunner, testArgv } from "./chainRunner.js";
 import { BUILD_FAILED, BUILD_TIMEOUT, stageBuildOf } from "./faultProbe.js";
 import { resolveTargetSymbol } from "./ledger.js";
-import { defaultDynamicProofRunner, ProofRefusalError, proofPreflight } from "./operations.js";
+import { assertProofSourceMatchesGraph, defaultDynamicProofRunner, ProofRefusalError, proofPreflight } from "./operations.js";
+import { draftProviderFor, draftProviderLine, type DraftProvider } from "./draftProvider.js";
 import { toWorkspaceRel } from "./reprove/paths.js";
 import { ORANGEPRO_VERSION } from "./version.js";
 import { checkBuild } from "./buildInfo.js";
@@ -66,7 +67,8 @@ export const CANDIDATE_REFUSALS = [
   "candidate_invalid",
   "fault_mismatch",
   "attempts_exhausted",
-  "not_installed"
+  "not_installed",
+  "source_mismatch"
 ] as const;
 
 // Which command is refusing: both share the fault-run checks.
@@ -323,12 +325,30 @@ export interface TestBriefResult {
   run_dir: string;
   brief: string;
   generation_request_sha256: string;
+  /** Which provider opro draft-test would use for this brief, by its own rules (0.2.67). Not part of the brief's bytes. */
+  draft_provider: DraftProvider;
 }
 
-export function opTestBrief(root: string, opts: { from_run: string; source?: string; add_to?: string }, deps: Pick<ProbeFaultDeps, "runId">): TestBriefResult {
+/**
+ * The checkout named by --source must be the one the graph was analyzed from (the check verify-test and prove make),
+ * refused before any brief is written or any model is called (0.2.67, case G item 3).
+ */
+export function checkSourceMatchesGraph(root: string, sourceRoot: string): void {
+  const graphPath = workspacePaths(root).graphPath;
+  if (!existsSync(graphPath)) return; // verify-test refuses a missing graph itself, with its own message
+  try {
+    assertProofSourceMatchesGraph(sourceRoot, loadGraph(graphPath));
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("prove source mismatch")) refuse("source_mismatch", `${error.message.replace(/^prove source mismatch: /, "").replace(/ Run OrangePro analyze\/prove against the same checkout before minting public Proven\.$/, "")}${SOURCE_HINT}`);
+    throw error;
+  }
+}
+
+export function opTestBrief(root: string, opts: { from_run: string; source?: string; add_to?: string }, deps: Pick<ProbeFaultDeps, "runId"> & { env?: NodeJS.ProcessEnv; provider?: string }): TestBriefResult {
   refusingCommand = "test-brief";
   const run = loadFaultRun(root, opts.from_run);
   const sourceRoot = resolve(opts.source ?? root);
+  checkSourceMatchesGraph(root, sourceRoot);
   const request = buildGenerationRequest(run, sourceRoot, opts.add_to);
   const runId = (deps.runId ?? newRunId)();
   const runDir = join(workspacePaths(root).dir, "proof-runs", runId);
@@ -338,7 +358,7 @@ export function opTestBrief(root: string, opts: { from_run: string; source?: str
   writeFileAtomic(join(runDir, "brief", "generation-request.json"), recordBytes(request));
   writeFileAtomic(join(runDir, "brief", "brief.md"), briefMarkdown(request, toWorkspaceRel(root, run.dir), toWorkspaceRel(root, runDir), opts.source ?? null));
   writeRunManifest(runDir, runId, ORANGEPRO_VERSION);
-  return { run_id: runId, run_dir: toWorkspaceRel(root, runDir), brief: toWorkspaceRel(root, join(runDir, "brief")), generation_request_sha256: recordSha256(request) };
+  return { run_id: runId, run_dir: toWorkspaceRel(root, runDir), brief: toWorkspaceRel(root, join(runDir, "brief")), generation_request_sha256: recordSha256(request), draft_provider: draftProviderFor(deps.env ?? process.env, deps.provider) };
 }
 
 const countsLine = (name: string, c: StageCounts): string => `${name}: ${c.executed} ran, ${c.passed} passed, ${c.failed} failed, ${c.pending} skipped`;
@@ -1283,5 +1303,5 @@ export function renderVerifyTest(result: VerifyTestResult): string[] {
 }
 
 export function renderTestBrief(result: TestBriefResult): string[] {
-  return [`Brief written: ${result.brief} (brief.md and generation-request.json, sha256 ${result.generation_request_sha256.slice(0, 12)}…)`, `Run folder: ${result.run_dir}`];
+  return [`Brief written: ${result.brief} (brief.md and generation-request.json, sha256 ${result.generation_request_sha256.slice(0, 12)}…)`, `Run folder: ${result.run_dir}`, draftProviderLine(result.draft_provider)];
 }

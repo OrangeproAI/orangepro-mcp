@@ -67,6 +67,8 @@ interface ResolvedRoute {
   handler: string;
   conditional: boolean;
   order: Order;
+  /** Every table on the way registers in first-match order (Starlette), not most-specific (Flask). */
+  ordered: boolean;
 }
 
 /** Something under `under` that answers requests the reader cannot see into. */
@@ -428,7 +430,7 @@ export function computePythonRouteLinks(input: {
       }
       const full = `${own}${r.path}`;
       const parts = joinPath(own, r.path);
-      for (const method of r.methods) table.routes.push({ method, parts, slash: full.length > 1 && full.endsWith("/"), path: `/${parts.join("/")}`, file: ref.file, handler: r.handler, conditional: r.conditional, order: [r.line] });
+      for (const method of r.methods) table.routes.push({ method, parts, slash: full.length > 1 && full.endsWith("/"), path: `/${parts.join("/")}`, file: ref.file, handler: r.handler, conditional: r.conditional, order: [r.line], ordered });
     }
     for (const m of info.mounts) {
       if (m.owner !== ref.name) continue;
@@ -450,7 +452,7 @@ export function computePythonRouteLinks(input: {
         // FastAPI copies a router's routes when it is included: later ones are not served.
         if (m.method !== "mount" && inner!.file === ref.file && r.order[0]! > m.line) continue;
         const parts = [...under, ...r.parts.slice(ownOfSub)];
-        table.routes.push({ ...r, parts, path: `/${parts.join("/")}`, conditional: r.conditional || m.conditional, order: [...order, ...r.order] });
+        table.routes.push({ ...r, parts, path: `/${parts.join("/")}`, conditional: r.conditional || m.conditional, order: [...order, ...r.order], ordered: r.ordered && ordered });
       }
     }
     tables.set(key, table);
@@ -614,13 +616,29 @@ export function computePythonRouteLinks(input: {
         }
         const method = call.verb.toUpperCase();
         const hits = new Map<string, ResolvedRoute>();
+        const maybes: ResolvedRoute[] = [];
         let unsure = false;
         for (const r of table.routes) {
           const m = r.method === method ? pathMatch(r, segs, call.slash) : "no";
           if (m === "yes" && !r.conditional) hits.set(`${r.file}#${r.handler} ${r.path}`, r);
-          else if (m !== "no") unsure = true;
+          else if (m !== "no") {
+            unsure = true;
+            maybes.push(r);
+          }
         }
-        const r = [...hits.values()][0];
+        let r = [...hits.values()][0];
+        // Item 66(a): where the first registered route answers (every table on the way is in first-match
+        // order), several matches resolve to the earliest one, if nothing that might match comes before it.
+        let firstRegistered = false;
+        if (r && (hits.size > 1 || unsure)) {
+          const all = [...hits.values()];
+          const first = all.reduce((a, b) => (after(a.order, b.order) ? b : a));
+          firstRegistered =
+            [...all, ...maybes].every((x) => x.ordered) &&
+            all.every((x) => x === first || after(x.order, first.order)) &&
+            maybes.every((x) => after(x.order, first.order));
+          if (firstRegistered) r = first;
+        }
         if (!r) {
           counts[unsure ? "several_routes" : "no_route"]++;
           continue;
@@ -628,7 +646,7 @@ export function computePythonRouteLinks(input: {
         const under = (b: Block): boolean => b.under.length <= segs.length && b.under.every((p, i) => segs[i] === null || segmentMatch(p, segs[i]!) !== "no");
         const inside = (b: Block): boolean => b.order.every((x, i) => r.order[i] === x);
         const blocked = table.blocks.some((b) => under(b) && !inside(b) && (b.always || after(r.order, b.order)));
-        if (hits.size > 1 || unsure || blocked) {
+        if (((hits.size > 1 || unsure) && !firstRegistered) || blocked) {
           counts.several_routes++;
           continue;
         }

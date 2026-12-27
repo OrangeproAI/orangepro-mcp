@@ -2,6 +2,18 @@
 
 Dates below are America/Los_Angeles (Pacific Time), converted from the npm publish timestamp (`npm view <package> time`) or from a cited GitHub release. This file covers `@orangepro/mcp-server` and `@orangepro/orangepro-mcp`. It includes only versions and dates that were verified, and it does not invent release notes. For versions that already have official notes in the repo or on GitHub, those notes are summarized or linked.
 
+## 0.2.67 — 2026-12-26
+
+Official notes: [docs/releases/0.2.67.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.67/docs/releases/0.2.67.md). GitHub release: [v0.2.67](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.67).
+
+From the official 0.2.67 notes:
+
+- More Python routes and calls are seen: a route declared at its router's prefix, a call on a parameter annotated with a class, a call through `from pkg import mod`, and a request the first registered route answers. A route path written as an f-string is no longer guessed.
+- A Python method that only hands its own arguments to another object's method is not counted through route reach (`pass_through`); a Go `type` declaration is not counted (`type_declaration`).
+- A TypeScript test that builds an object links only the methods it calls.
+- `opro test-brief` names the provider `opro draft-test` will use; a `--source` that is not the analyzed checkout is refused before any model call.
+- The first run after upgrading is a full run: analyzer v27.
+
 ## 0.2.66 — 2026-12-24
 
 Official notes: [docs/releases/0.2.66.md](https://github.com/OrangeproAI/orangepro-mcp/blob/v0.2.66/docs/releases/0.2.66.md). GitHub release: [v0.2.66](https://github.com/OrangeproAI/orangepro-mcp/releases/tag/v0.2.66).
