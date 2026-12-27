@@ -21,6 +21,8 @@ export const TRIVIAL_BODY_REASON =
 export const NOT_EXPORTED_REASON = "Module-level function no export reaches — kept in the graph to follow a change to its public callers, never counted.";
 export const DATA_ONLY_CLASS_REASON =
   "Declares data only (no method, nothing computed: a docstring, annotations and literal values) — kept for grounding, excluded from the behavior denominator.";
+export const TYPE_DECLARATION_REASON =
+  "Type declaration (a struct, interface or alias): it declares a shape and decides nothing; its methods count on their own — kept for grounding, excluded from the behavior denominator.";
 export const DOCUMENTED_PRIVATE_REASON = "Documented private/internal by its own JSDoc — kept for grounding, excluded from the behavior denominator.";
 
 /**

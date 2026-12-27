@@ -31,7 +31,7 @@ import { extractSymbolsWithMeta, extractTestNames, MAX_SYMBOLS_PER_FILE, type Ex
 import { extractTreeSitterStructure, extractTreeSitterSymbols, treeSitterReady, treeSitterStatus, type TreeSitterStructure } from "./treeSitter/engine.js";
 import { isTreeSitterLanguage } from "./treeSitter/languages.js";
 import { conventionSibling, isConventionLanguage } from "./linkage/conventions.js";
-import { isBoilerplateSymbol, BOILERPLATE_REASON, DATA_ONLY_CLASS_REASON, DOCUMENTED_PRIVATE_REASON, NOT_EXPORTED_REASON, TRIVIAL_BODY_REASON } from "./boilerplate.js";
+import { isBoilerplateSymbol, BOILERPLATE_REASON, DATA_ONLY_CLASS_REASON, TYPE_DECLARATION_REASON, DOCUMENTED_PRIVATE_REASON, NOT_EXPORTED_REASON, TRIVIAL_BODY_REASON } from "./boilerplate.js";
 import { entryFileReexports } from "./entryReexports.js";
 import type { NotSupportedEntry } from "./exportShapes.js";
 import { extractCalls, type RawCall } from "./callGraph.js";
@@ -1427,7 +1427,11 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
           const gate = exportGate.get(sym.name);
           const gateReasons = gate && !gate.counted ? gate.reasons : [];
           // SC-04: a Python class whose body only declares data decides nothing; it stays in the graph, uncounted.
-          const dataOnlyClass = sym.symbol_kind === "class" && sym.seen_by !== "local_helper" && treeStructure?.pythonDataOnlyClasses?.includes(sym.name) === true;
+          const pythonDataOnly = sym.symbol_kind === "class" && sym.seen_by !== "local_helper" && treeStructure?.pythonDataOnlyClasses?.includes(sym.name) === true;
+          // Item 65: a Go `type` declaration (struct, interface, alias, func type) declares a shape and decides
+          // nothing; its methods are symbols of their own and count on their own. Kept in the graph, uncounted.
+          const goTypeDeclaration = language === "go" && sym.symbol_kind === "class";
+          const dataOnlyClass = pythonDataOnly || goTypeDeclaration;
           const cliDenominatorOverride = !dataOnlyClass && base.cliDenominatorOverride && gateReasons.length === 0;
           const surfaceReason = dataOnlyClass ? null : gate ? (gate.counted ? gate.surfaceReason : null) : base.surfaceReason;
           const publicApiEntry = !dataOnlyClass && (gate ? gate.counted && gate.publicApiEntry : base.publicApiEntry);
@@ -1469,7 +1473,7 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                 ...(behaviorSurfaceExcluded ? { denominator_reason_code: "infra_behavior_surface" } : {}),
                 ...(notEntryPointAdjacent ? { denominator_reason_code: "not_entry_point_adjacent" } : {}),
                 ...(gateReasons.length > 0 ? { denominator_reason_code: gateReasons[0], not_counted_because: gateReasons } : {}),
-                ...(dataOnlyClass ? { denominator_reason_code: "data_only_class" } : {}),
+                ...(dataOnlyClass ? { denominator_reason_code: goTypeDeclaration ? "type_declaration" : "data_only_class" } : {}),
                 ...(pythonRankingExclusion
                   ? {
                       ranking_exclusion_code:
@@ -1504,6 +1508,8 @@ export function analyzeRepo(root: string, opts: AnalyzeOptions = {}): AnalyzeFra
                   ? GENERATED_CODE_REASON
                   : isBoilerplate
                   ? BOILERPLATE_REASON
+                  : goTypeDeclaration
+                  ? TYPE_DECLARATION_REASON
                   : dataOnlyClass
                   ? DATA_ONLY_CLASS_REASON
                   : gateReasons[0] === "documented_private"
